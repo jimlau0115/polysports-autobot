@@ -4921,15 +4921,19 @@ class HkjcQuantEngine:
         cfg = self.get_config()
         model_state = self.get_model_state()
         initial_bk = float(cfg.get("initial_bankroll_hkd", 100000.0))
+        m_date = str(self.meeting_info.get("date") or "").strip()
+        day_prefix = f"HKJC-{m_date}-%" if m_date else "HKJC-%"
 
         with self.db._connect() as conn:
             bet_rows = conn.execute(
-                "SELECT * FROM hkjc_paper_bets ORDER BY id DESC LIMIT 150"
+                "SELECT * FROM hkjc_paper_bets WHERE race_id LIKE ? ORDER BY id DESC LIMIT 150",
+                (day_prefix,),
             ).fetchall()
             bets = [dict(r) for r in bet_rows]
 
             evo_rows = conn.execute(
-                "SELECT * FROM hkjc_model_evolutions ORDER BY id DESC LIMIT 40"
+                "SELECT * FROM hkjc_model_evolutions WHERE race_id LIKE ? ORDER BY id DESC LIMIT 40",
+                (day_prefix,),
             ).fetchall()
             evolutions = []
             for er in evo_rows:
@@ -4939,6 +4943,7 @@ class HkjcQuantEngine:
                 d["new_weights"] = json.loads(d.pop("new_weights_json", "{}"))
                 evolutions.append(d)
 
+            # Scope KPI 2 (累計實戰損益 & 報酬率) strictly to TODAY'S meeting date!
             agg = conn.execute(
                 """
                 SELECT
@@ -4951,8 +4956,15 @@ class HkjcQuantEngine:
                     COALESCE(SUM(CASE WHEN status IN ('WON', 'LOST') THEN payout_hkd ELSE 0.0 END), 0.0) AS total_payout_hkd,
                     COALESCE(SUM(CASE WHEN status IN ('WON', 'LOST') THEN net_pnl_hkd ELSE 0.0 END), 0.0) AS realized_pnl_hkd
                 FROM hkjc_paper_bets
-                """
+                WHERE race_id LIKE ?
+                """,
+                (day_prefix,),
             ).fetchone()
+
+            all_pnl_row = conn.execute(
+                "SELECT COALESCE(SUM(CASE WHEN status IN ('WON', 'LOST') THEN net_pnl_hkd ELSE 0.0 END), 0.0) AS all_realized_pnl FROM hkjc_paper_bets"
+            ).fetchone()
+            all_realized_pnl = float(all_pnl_row["all_realized_pnl"] or 0.0)
 
             tg_rows = conn.execute(
                 "SELECT * FROM hkjc_telegram_logs ORDER BY id DESC LIMIT 25"
@@ -4966,17 +4978,34 @@ class HkjcQuantEngine:
         lost_bets = int(agg["lost_bets"] or 0)
         settled_count = won_bets + lost_bets
 
-        equity_hkd = round(initial_bk + realized_pnl, 2)
+        # Keep live equity consistent with user's configured current bankroll + today's intraday PnL
+        equity_hkd = round(initial_bk + all_realized_pnl, 2)
         cash_hkd = round(max(0.0, equity_hkd - open_stake), 2)
         roi_pct = round((realized_pnl / settled_stake) * 100.0, 2) if settled_stake > 0 else 0.0
         win_rate_pct = round((won_bets / settled_count) * 100.0, 1) if settled_count > 0 else 0.0
 
-        cm = model_state["cumulative_metrics"]
-        races_learned = max(1, int(model_state.get("races_learned", 0)))
-        avg_ll_b2 = round(cm["benter2_log_loss_sum"] / races_learned, 4) if model_state.get("races_learned", 0) > 0 else 0.0
-        avg_ll_b1 = round(cm["benter1_log_loss_sum"] / races_learned, 4) if model_state.get("races_learned", 0) > 0 else 0.0
+        # Scope KPI 3 (預測優勢: Log-Loss, Top-1, Top-3) strictly to TODAY'S settled races!
+        settled_today = [r for r in self.races if r["status"] == "SETTLED" and r.get("settlement")]
+        settled_races_count = len(settled_today)
+        if settled_races_count > 0:
+            day_ll2_sum = sum(float((r["settlement"].get("comparison") or {}).get("log_loss_benter2") or 0.0) for r in settled_today)
+            day_ll1_sum = sum(float((r["settlement"].get("comparison") or {}).get("log_loss_benter1") or 0.0) for r in settled_today)
+            avg_ll_b2 = round(day_ll2_sum / settled_races_count, 4)
+            avg_ll_b1 = round(day_ll1_sum / settled_races_count, 4)
+            day_top1_b2 = sum(1 for r in settled_today if int((r["settlement"].get("comparison") or {}).get("winner_rank_benter2") or 99) == 1)
+            day_top1_b1 = sum(1 for r in settled_today if int((r["settlement"].get("comparison") or {}).get("winner_rank_benter1") or 99) == 1)
+            day_top3_b2 = sum(1 for r in settled_today if int((r["settlement"].get("comparison") or {}).get("winner_rank_benter2") or 99) <= 3)
+            day_top3_b1 = sum(1 for r in settled_today if int((r["settlement"].get("comparison") or {}).get("winner_rank_benter1") or 99) <= 3)
+            today_pairwise_samples = sum(int((r["settlement"].get("comparison") or {}).get("pairwise_samples") or 0) for r in settled_today)
+        else:
+            avg_ll_b2 = 0.0
+            avg_ll_b1 = 0.0
+            day_top1_b2 = 0
+            day_top1_b1 = 0
+            day_top3_b2 = 0
+            day_top3_b1 = 0
+            today_pairwise_samples = 0
 
-        settled_races_count = sum(1 for r in self.races if r["status"] == "SETTLED")
         next_open_race = next((r for r in self.races if r["status"] != "SETTLED"), None)
 
         # Strip private internal keys (starting with '_') before serializing races to frontend
@@ -5041,10 +5070,11 @@ class HkjcQuantEngine:
                 "total_races_count": len(clean_races),
                 "avg_log_loss_benter2": avg_ll_b2,
                 "avg_log_loss_benter1": avg_ll_b1,
-                "top1_hits_benter2": cm.get("top1_hits_benter2", 0),
-                "top1_hits_benter1": cm.get("top1_hits_benter1", 0),
-                "top3_hits_benter2": cm.get("top3_hits_benter2", 0),
-                "top3_hits_benter1": cm.get("top3_hits_benter1", 0),
+                "top1_hits_benter2": day_top1_b2,
+                "top1_hits_benter1": day_top1_b1,
+                "top3_hits_benter2": day_top3_b2,
+                "top3_hits_benter1": day_top3_b1,
+                "today_pairwise_samples": today_pairwise_samples,
             },
             "next_open_race_id": next_open_race["race_id"] if next_open_race else None,
             "races": clean_races,

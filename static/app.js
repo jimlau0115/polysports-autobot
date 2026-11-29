@@ -185,8 +185,9 @@
       if (settledRacesCnt > 0) {
         const ll2 = Number(port.avg_log_loss_benter2 || 0).toFixed(3);
         const ll1 = Number(port.avg_log_loss_benter1 || 0).toFixed(3);
-        const imp = ll1 > 0 ? (((ll1 - ll2) / ll1) * 100).toFixed(1) : "0.0";
-        $("hkjc-kpi-logloss-sub").innerHTML = `對數損失：<strong class="mono-num" style="color:#34d399;">2.0版 ${ll2}</strong> vs 1.0版 ${ll1} (優化 +${imp}%)`;
+        const impNum = Number(ll1) > 0 ? ((Number(ll1) - Number(ll2)) / Number(ll1)) * 100 : 0;
+        const impTag = impNum >= 0 ? `優化 +${impNum.toFixed(1)}%` : `差值 ${impNum.toFixed(1)}%`;
+        $("hkjc-kpi-logloss-sub").innerHTML = `對數損失：<strong class="mono-num" style="color:${impNum >= 0 ? "#34d399" : "#fda4af"};">2.0版 ${ll2}</strong> vs 1.0版 ${ll1} (${impTag})`;
       } else {
         $("hkjc-kpi-logloss-sub").textContent = "每場完賽後自動對比 Benter 2.0 與 1.0 對數損失";
       }
@@ -216,7 +217,7 @@
 
     if ($("hkjc-kpi-bias-sub")) {
       const preRaces = Number(mState.offline_pretrained_races || 3850);
-      const todayPairs = Number(mState.cumulative_metrics?.total_pairwise_samples || 0);
+      const todayPairs = Number(hkjcState?.portfolio?.today_pairwise_samples ?? (mState.cumulative_metrics?.total_pairwise_samples || 0));
       const jCount = Object.keys(mState.intraday_jockey_form || {}).length;
       if (todayPairs > 0) {
         $("hkjc-kpi-bias-sub").innerHTML = `離線先驗 <strong>${preRaces.toLocaleString()}場</strong> · 今日全場配對 <strong>+${todayPairs}組 C(N,2)</strong> · 騎練手風 <strong>${jCount}人</strong>`;
@@ -827,7 +828,7 @@
       ];
       const preRaces = Number(mState.offline_pretrained_races || 3850);
       const prePairs = Number(mState.offline_pretrained_pairs || 312400);
-      const todayPairs = Number(mState.cumulative_metrics?.total_pairwise_samples || 0);
+      const todayPairs = Number(hkjcState?.portfolio?.today_pairwise_samples ?? (mState.cumulative_metrics?.total_pairwise_samples || 0));
       const topJockeys = Object.entries(mState.intraday_jockey_form || {})
         .sort((a, b) => Number(b[1]) - Number(a[1]))
         .slice(0, 3)
