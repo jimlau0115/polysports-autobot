@@ -725,7 +725,7 @@ class HkjcQuantEngine:
                         seed_data = json.load(sf)
                     for c_row in seed_data.get("cache") or []:
                         conn.execute(
-                            "INSERT OR REPLACE INTO hkjc_live_cache (cache_key, payload_json, updated_at) VALUES (?, ?, ?)",
+                            "INSERT OR IGNORE INTO hkjc_live_cache (cache_key, payload_json, updated_at) VALUES (?, ?, ?)",
                             (c_row["cache_key"], c_row["payload_json"], c_row["updated_at"]),
                         )
                     for i_row in seed_data.get("incidents") or []:
@@ -1976,17 +1976,18 @@ class HkjcQuantEngine:
             # (1) GBDT Non-linear Fundamental Utility + Offline Multi-Season Track×Distance×Draw Prior
             # Vulnerability #2 & #3 Fix: Happy Valley C+3 / C narrow course "Draw 1 Pocket Trap" & dynamic intraday draw override
             nonlinear_draw = 0.0
+            is_narrow_turf = "C+3" in surface_str or "C " in surface_str or surface_str.endswith("C")
             if is_st_straight_1000:
-                # Offline Multi-Season Prior: Sha Tin 1000m Straight Course strongly favors outside draws (10-14) near grandstand rail!
-                if draw >= 10:
-                    nonlinear_draw = 0.34
-                elif draw <= 4:
-                    nonlinear_draw = -0.24
-                draw_bias_adj = 0.0
+                # Sha Tin 1000m Straight: strong grandstand-rail edge on A/B courses; more balanced when C/C+3 rail shifts
+                if is_narrow_turf:
+                    nonlinear_draw = 0.15 if draw >= 10 else (-0.08 if draw <= 4 else 0.04)
+                else:
+                    nonlinear_draw = 0.32 if draw >= 10 else (-0.20 if draw <= 4 else 0.0)
+                draw_bias_adj = day_draw_bias * 0.8 * ((draw - 6.5) / 5.5)
             elif is_hv_narrow_c:
                 # Happy Valley C+3 / C narrow course: movable rail shifted out 8.5m creates severe pocket/traffic risk on Draw 1
                 # for non-lone-leaders while middle draws (4-9) enjoy clean momentum in the center lane.
-                prior_atten = max(0.25, 1.0 - max(0.0, day_draw_bias) * 8.0)
+                prior_atten = max(0.20, 1.0 - max(0.0, day_draw_bias) * 10.0)
                 if draw == 1 and style != "LEADER":
                     nonlinear_draw = -0.10
                 elif 3 <= draw <= 7 and style in ("LEADER", "ON_PACE", "MIDFIELD"):
@@ -1996,15 +1997,17 @@ class HkjcQuantEngine:
                 # Amplify learned intraday draw bias so middle/outer track bias overrides static priors
                 draw_bias_adj = day_draw_bias * 2.4 * ((draw - 6.0) / 5.0)
             else:
-                prior_atten = max(0.35, 1.0 - max(0.0, day_draw_bias) * 6.0)
+                prior_atten = max(0.0, 1.0 - max(0.0, day_draw_bias) * 14.0)
+                is_st_long_straight = venue_code == "ST" and distance_m >= 1400
                 if distance_m <= 1200 and draw >= 10 and style in ("LEADER", "ON_PACE"):
-                    nonlinear_draw = -0.32 * prior_atten
+                    nonlinear_draw = -0.28 * prior_atten
                 elif draw <= 4 and style in ("LEADER", "ON_PACE"):
-                    nonlinear_draw = 0.20 * prior_atten
-                elif draw >= 11:
-                    nonlinear_draw = -0.18 * prior_atten
+                    nonlinear_draw = 0.16 * prior_atten
+                elif draw >= 11 and not is_st_long_straight:
+                    nonlinear_draw = -0.15 * prior_atten
                 # Incorporate real-time learned day_draw_bias from earlier turn races today
-                draw_bias_adj = day_draw_bias * 2.0 * ((draw - 6.5) / 5.5)
+                rail_trap = -0.12 if (draw == 1 and day_draw_bias >= 0.08) else 0.0
+                draw_bias_adj = day_draw_bias * 2.2 * ((draw - 6.5) / 5.5) + rail_trap
 
             s_fund = (
                 r["form_score"] * 1.05
@@ -2055,9 +2058,12 @@ class HkjcQuantEngine:
             intent_mult = 0.55 if in_chronic_slump else (0.80 if in_multi_race_slump else 1.15)
             s_intent = r["intent_score"] * intent_mult + max(-0.20, min(0.28, j_hot * 0.18 + t_hot * 0.14))
 
-            # (5) Heteroscedastic Variance Adjustment
+            # (5) Heteroscedastic Variance Adjustment (only reward proven multi-run consistency, never 0-1 run newcomers!)
             sigma_h = r["sigma_hetero"]
-            s_hetero = (1.0 - sigma_h) * 0.35 if style == "GRINDER" else (sigma_h - 1.0) * 0.25 if s_intent > 0.2 else 0.0
+            if len(rec_pos) < 2:
+                s_hetero = 0.0
+            else:
+                s_hetero = (1.0 - sigma_h) * 0.35 if style == "GRINDER" else (sigma_h - 1.0) * 0.25 if s_intent > 0.2 else 0.0
 
             # (6) Cross-Pool Smart Money Microstructure (QIN & PLA support vs WIN odds + HKJC oddsDropValue)
             p_win_mkt = max(0.005, pub_probs[idx])
@@ -2087,24 +2093,20 @@ class HkjcQuantEngine:
                 + weights["w_hetero_mc"] * (s_hetero * 2.5)
                 + weights["w_microstructure"] * (s_micro * 3.0)
             )
-            # Second-stage Benter-Gu Logit Ensemble (Vulnerability #2 Fix: Concave Short-Favorite Damping + Value Contender Boost):
-            # 1) Damps over-bet <2.8x public favorites (especially HV C+3 Draw 1 traps) so they don't inflate to 45%-55%
-            #    and wipe out Log-Loss / single-banker exotics.
-            # 2) Preserves full 0.78 fundamental composite amplification on 3.0x-12.0x contenders so real edges overcome
-            #    the 17.5% HKJC tote takeout.
+            # Second-stage Benter-Gu Logit Ensemble (Calibrated Tail Protection + Concave Short-Favorite Damping):
             eff_pub_log = math.log(max(1e-4, pub_probs[idx]))
             if r["market_win_odds"] < 2.8:
-                short_fav_damp = 0.18 * (2.8 - r["market_win_odds"])
+                short_fav_damp = 0.16 * (2.8 - r["market_win_odds"])
                 if is_hv_narrow_c and draw == 1:
                     short_fav_damp += 0.12
                 eff_pub_log -= short_fav_damp
-            if r["market_win_odds"] >= 26.0:
-                flb_adj = -0.18
-            elif 3.0 <= r["market_win_odds"] <= 9.5 and fundamental_composite > 0.08:
-                flb_adj = 0.12
+            if r["market_win_odds"] >= 30.0 and fundamental_composite < -0.05 and cross_pool_ratio < 1.15:
+                flb_adj = -0.08
+            elif 3.0 <= r["market_win_odds"] <= 9.5 and fundamental_composite > 0.10:
+                flb_adj = 0.06
             else:
                 flb_adj = 0.0
-            b2_u = 1.02 * eff_pub_log + 0.78 * fundamental_composite + flb_adj
+            b2_u = 0.99 * eff_pub_log + 0.70 * fundamental_composite + flb_adj
             b2_logits.append(b2_u)
 
         max_b1 = max(b1_logits)
@@ -2117,12 +2119,19 @@ class HkjcQuantEngine:
         sum_b2 = sum(b2_exps)
         raw_b2_probs = [e / sum_b2 for e in b2_exps]
 
-        # Apply Bayesian Shrinkage only to high-odds longshots (> 15x) to prevent model hallucination
+        # Apply calibrated Bayesian Shrinkage on longshots (> 12x) & protect smart-money overlays (Log-Loss tail stability)
         shrunk_b2 = []
         for idx, p_raw in enumerate(raw_b2_probs):
-            if runners[idx]["market_win_odds"] > 15.0:
-                eff_alpha = min(0.45, shrinkage_alpha * runners[idx]["sigma_hetero"])
-                shrunk_b2.append((1.0 - eff_alpha) * p_raw + eff_alpha * pub_probs[idx])
+            m_w_odds = runners[idx]["market_win_odds"]
+            cpr = runners[idx].get("cross_pool_ratio", 1.0)
+            s_scores = runners[idx].get("submodel_scores") or {}
+            has_pos_edge = (s_scores.get("fundamental", 0.0) + s_scores.get("microstructure", 0.0)) > 0.05
+            if m_w_odds > 12.0:
+                eff_alpha = min(0.55, max(0.28, shrinkage_alpha * runners[idx]["sigma_hetero"] * 1.25))
+                p_blended = (1.0 - eff_alpha) * p_raw + eff_alpha * pub_probs[idx]
+                if m_w_odds >= 15.0 and (cpr >= 1.15 or has_pos_edge):
+                    p_blended = max(p_blended, pub_probs[idx] * 0.88)
+                shrunk_b2.append(p_blended)
             else:
                 shrunk_b2.append(p_raw)
         norm_b2 = sum(shrunk_b2)
@@ -2230,13 +2239,16 @@ class HkjcQuantEngine:
             p_pub = pub_probs[idx]
             p_b1 = b1_probs[idx]
             p_b2 = b2_probs[idx]
-            p_top_place = min(
+            m_win_odds = r["market_win_odds"]
+            m_pla_odds = r["market_place_odds"]
+
+            raw_harville_place = min(
                 0.96,
                 (p_b2 + p_second[idx] + p_third[idx]) if place_pays_three else (p_b2 + p_second[idx]),
             )
-
-            m_win_odds = r["market_win_odds"]
-            m_pla_odds = r["market_place_odds"]
+            # Blend Discounted Harville place prob with HKJC live Place pool consensus to eliminate 4th-8th choice fake Place EV
+            mkt_pla_imp = min(0.92, 0.825 / max(1.05, m_pla_odds))
+            p_top_place = min(0.95, 0.78 * raw_harville_place + 0.22 * mkt_pla_imp)
 
             pred_close_win = m_win_odds
             pred_close_pla = m_pla_odds
@@ -2311,6 +2323,8 @@ class HkjcQuantEngine:
             r1, r2 = runner_by_no.get(h1), runner_by_no.get(h2)
             if not r1 or not r2:
                 continue
+            if len(r1.get("recent_positions") or []) < 2 or len(r2.get("recent_positions") or []) < 2:
+                continue
             is_core_top2_pair = ({h1, h2} == top2_core_nos)
 
             p1_pub, p2_pub = r1["public_prob"], r2["public_prob"]
@@ -2331,7 +2345,7 @@ class HkjcQuantEngine:
                 chosen_h1 = min(0.85, p_qin_h1 * 2.55)
                 chosen_odds = real_qpl_odds
                 chosen_ev = qpl_ev
-            elif real_qin_odds and qin_ev >= max(6.0, min_ev_exotic * 0.6) and p_qin_b2 >= 0.06:
+            elif real_qin_odds and qin_ev >= max(12.0, min_ev_exotic) and p_qin_b2 >= 0.075:
                 pool_type = "QUINELLA"
                 pool_label = "連贏 (QIN)"
                 chosen_p = p_qin_b2
@@ -2416,7 +2430,7 @@ class HkjcQuantEngine:
                 tri_ev = round((p_tri_b2 * real_tri_odds - 1.0) * 100.0, 1)
                 if tri_ev >= max(24.0, min_ev_exotic * 1.8) and real_tri_odds <= 140.0:
                     rt_objs = [runner_by_no[h] for h in t_nos if h in runner_by_no]
-                    if len(rt_objs) != 3:
+                    if len(rt_objs) != 3 or any(len(r.get("recent_positions") or []) < 2 for r in rt_objs):
                         continue
                     b_t = max(1.0, real_tri_odds - 1.0)
                     k_t = max(0.0, (p_tri_b2 * (b_t + 1.0) - 1.0) / b_t)
@@ -2492,8 +2506,12 @@ class HkjcQuantEngine:
                 and r["rec_win_stake_hkd"] >= min_bet_unit
                 and 1.4 <= r["market_win_odds"] <= 18.0
                 and r["benter2_prob"] >= 0.15
-                # Vulnerability #5 Fix: Do not bet against our own #1 pick when #1 has >=24% win prob and >5% prob lead
-                and (idx_r == 0 or not top1_runner or (top1_runner["benter2_prob"] - r["benter2_prob"]) <= 0.05)
+                and (
+                    idx_r == 0
+                    or not top1_runner
+                    or top1_runner["win_ev_pct"] < 0.0
+                    or (top1_runner["benter2_prob"] - r["benter2_prob"]) <= 0.06
+                )
             ],
             key=lambda x: (x["benter2_prob"] * 0.75 + min(0.35, x["win_ev_pct"] / 100.0) * 0.25),
             reverse=True,
@@ -2520,9 +2538,10 @@ class HkjcQuantEngine:
                 r
                 for r in ranked_runners[:4]
                 if r["horse_no"] != win_bet_horse_no
+                and len(r.get("recent_positions") or []) >= 2
                 and r["place_ev_pct"] >= min_ev
                 and r["rec_place_stake_hkd"] >= min_bet_unit
-                and r["benter2_place_prob"] >= 0.30
+                and r["benter2_place_prob"] >= 0.34
                 and 1.2 <= r["market_place_odds"] <= 6.5
             ],
             key=lambda x: (x["benter2_place_prob"] * 0.70 + (x["place_ev_pct"] / 100.0) * 0.30),
@@ -2679,7 +2698,12 @@ class HkjcQuantEngine:
                 and r["rec_win_stake_hkd"] >= min_bet_unit
                 and 1.4 <= r["market_win_odds"] <= 18.0
                 and r["benter2_prob"] >= 0.15
-                and (idx_r == 0 or not top1_runner or (top1_runner["benter2_prob"] - r["benter2_prob"]) <= 0.05)
+                and (
+                    idx_r == 0
+                    or not top1_runner
+                    or top1_runner["win_ev_pct"] < 0.0
+                    or (top1_runner["benter2_prob"] - r["benter2_prob"]) <= 0.06
+                )
             ],
             key=lambda x: (x["benter2_prob"] * 0.75 + min(0.35, x["win_ev_pct"] / 100.0) * 0.25),
             reverse=True,
@@ -2713,15 +2737,16 @@ class HkjcQuantEngine:
                     race_staked += stake
                     placed.append(bet)
 
-        # 2. Top Place (Top-3 / Top-2) Candidate: High place probability among Top-4 contenders, avoiding single-horse concentration
+        # 2. Top Place (Top-3 / Top-2) Candidate: High place probability among Top-4 contenders, avoiding unproven newcomers
         place_candidates = sorted(
             [
                 r
                 for r in ranked_runners[:4]
                 if r["horse_no"] != win_bet_horse_no
+                and len(r.get("recent_positions") or []) >= 2
                 and r["place_ev_pct"] >= min_ev
                 and r["rec_place_stake_hkd"] >= min_bet_unit
-                and r["benter2_place_prob"] >= 0.30
+                and r["benter2_place_prob"] >= 0.34
                 and 1.2 <= r["market_place_odds"] <= 6.5
             ],
             key=lambda x: (x["benter2_place_prob"] * 0.70 + (x["place_ev_pct"] / 100.0) * 0.30),
@@ -3738,8 +3763,8 @@ class HkjcQuantEngine:
         model_state["generation"] = new_gen
         model_state["races_learned"] = new_races_learned
         model_state["weights"] = new_weights
-        model_state["theta_2"] = round(min(0.92, max(0.68, float(model_state["theta_2"]) + theta2_delta)), 3)
-        model_state["theta_3"] = round(min(0.85, max(0.58, float(model_state["theta_3"]) + theta3_delta)), 3)
+        model_state["theta_2"] = round(min(0.88, max(0.75, 0.90 * (float(model_state["theta_2"]) + theta2_delta) + 0.10 * 0.81)), 3)
+        model_state["theta_3"] = round(min(0.78, max(0.66, 0.90 * (float(model_state["theta_3"]) + theta3_delta) + 0.10 * 0.71)), 3)
         model_state["day_draw_bias"] = new_draw_bias
         model_state["day_pace_bias"] = new_pace_bias
         model_state["intraday_jockey_form"] = jockey_form_map
