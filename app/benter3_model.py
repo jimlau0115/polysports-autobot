@@ -1,12 +1,11 @@
 """
-HKJC Quant 3.2 Core Model Architecture (Gu-Benter 3.2):
-1. Shared Joint Trainer for Analytical Decoupled-AdamW SetCrossHorseAttention + Stage-1 PlackettLuceGBDT
-   (used identically by offline CV training AND online rolling auto-retraining!)
+HKJC Quant 3.3 Core Model Architecture (Gu-Benter 3.3 Orthogonal Residual & Portfolio Kelly):
+1. Pure 28-Feature Static/Bayesian PlackettLuceGBDT (masking zeroed live-only features to eliminate Train-Serving Skew)
+   + Decoupled-AdamW SetCrossHorseAttention + OnlineMicrostructureHead (per-race incremental updates on trials/odds/smart-money)
 2. 5D Dynamic Bayesian State-Space Rating (mu_base, beta_dist, delta_hv, delta_awt, delta_wet, sigma)
-   + Empirical Bayes Trainer×Jockey Synergy + Empirical Bayes Sire Pedigree Profiles
-   + Zero-Mean Population-Calibrated Track×Distance×Class Par Sectionals
-3. Common Pace-Factor (Z_pace) + Common Rail/Draw-Factor (Z_rail) Correlated Antithetic 20,000-Trial
-   Heteroscedastic Monte Carlo Exotic Pricer (PLA / QIN / QPL / FCT / TRI / 3T)
+   + Continuous Penetrometer/Hammer Going Wetness + Daily Track-Variant & Weight Normalized Speed Figures
+3. Dual-Factor (Z_pace + Non-Linear Z_rail) Antithetic 20,000-Trial Monte Carlo
+   + Simultaneous Multi-Pool Log-Growth Portfolio Kelly Optimizer
 """
 
 from __future__ import annotations
@@ -55,6 +54,11 @@ V3_FEATURE_NAMES: List[str] = [
 ]
 
 NUM_V3_FEATURES = len(V3_FEATURE_NAMES)
+# Mask live-only / market columns (0: mkt_log_prob, 1: mkt_prob, 7: trial_edge, 8: odds_velocity, 9: cross_pool_ratio)
+# so PlackettLuceGBDT trains exclusively on 28 uniformly-populated historical features (zero Train-Serving Skew)!
+LIVE_MICRO_INDICES: Tuple[int, ...] = (7, 8, 9)
+GBDT_MASKED_INDICES: Tuple[int, ...] = (0, 1, 7, 8, 9)
+V3_GBDT_FEATURE_INDICES: Tuple[int, ...] = tuple(i for i in range(NUM_V3_FEATURES) if i not in GBDT_MASKED_INDICES)
 
 
 def _softmax_1d(x: np.ndarray) -> np.ndarray:
@@ -64,22 +68,41 @@ def _softmax_1d(x: np.ndarray) -> np.ndarray:
     return e / max(1e-12, s)
 
 
-def encode_going_wetness(going_str: str) -> float:
-    """Maps official HKJC Going ('好/快', '好地至快地', '好', '好地至黏地', '黏', '軟', '濕慢') onto [-0.35, +1.0]."""
+def encode_going_wetness(
+    going_str: str,
+    penetrometer: Optional[float] = None,
+    hammer: Optional[float] = None,
+    surface: str = "",
+) -> float:
+    """
+    Maps official HKJC Going ('好/快', '好地至快地', '好', '好地至黏地', '黏', '軟', '濕慢')
+    plus live turf Penetrometer (neutral ~2.72) and Clegg Hammer (neutral ~9.2) onto [-0.40, +1.0].
+    """
     g = str(going_str or "").strip()
+    base = 0.0
     if any(k in g for k in ("軟", "重", "爛", "SOFT", "HEAVY")):
-        return 1.0
-    if any(k in g for k in ("濕慢", "WET SLOW")):
-        return 0.85
-    if any(k in g for k in ("好/黏", "好至黏", "好地至黏", "YIELDING", "GOOD TO YIELDING")):
-        return 0.45
-    if "黏" in g:
-        return 0.80
-    if any(k in g for k in ("快", "FIRM")) and "好" not in g:
-        return -0.35
-    if any(k in g for k in ("好/快", "好至快", "好地至快", "GOOD TO FIRM")):
-        return -0.25
-    return 0.0
+        base = 1.0
+    elif any(k in g for k in ("濕慢", "WET SLOW")):
+        base = 0.85
+    elif any(k in g for k in ("好/黏", "好至黏", "好地至黏", "YIELDING", "GOOD TO YIELDING")):
+        base = 0.45
+    elif "黏" in g:
+        base = 0.80
+    elif any(k in g for k in ("快", "FIRM")) and "好" not in g:
+        base = -0.35
+    elif any(k in g for k in ("好/快", "好至快", "好地至快", "GOOD TO FIRM")):
+        base = -0.25
+
+    if "全天候" not in (surface or ""):
+        adj = 0.0
+        if penetrometer is not None and 2.1 <= float(penetrometer) <= 3.5:
+            # Higher penetrometer reading = softer/wetter turf; lower = firmer turf
+            adj += max(-0.12, min(0.24, (float(penetrometer) - 2.72) * 1.15))
+        if hammer is not None and 5.5 <= float(hammer) <= 13.0:
+            # Lower hammer reading = softer/wetter turf; higher = firmer turf
+            adj += max(-0.10, min(0.14, (9.20 - float(hammer)) * 0.10))
+        base = max(-0.40, min(1.0, base + adj))
+    return round(base, 4)
 
 
 def make_par_key(venue: str, surface: str, distance_m: int, race_class: str = "") -> str:
@@ -123,6 +146,7 @@ class DynamicBayesianStateTracker:
         self.tj_stats: Dict[str, Dict[str, float]] = {}
         self.sire_stats: Dict[str, Dict[str, float]] = {}
         self.horse_sectionals: Dict[str, List[Dict[str, float]]] = {}
+        self.horse_speed_figs: Dict[str, List[float]] = {}
         self.sectional_pars: Dict[str, Dict[str, float]] = {}
         if prior_state:
             self.load_dict(prior_state)
@@ -133,6 +157,7 @@ class DynamicBayesianStateTracker:
         cloned.tj_stats = {k: dict(v) for k, v in self.tj_stats.items()}
         cloned.sire_stats = {k: dict(v) for k, v in self.sire_stats.items()}
         cloned.horse_sectionals = {k: [dict(x) for x in v] for k, v in self.horse_sectionals.items()}
+        cloned.horse_speed_figs = {k: list(v) for k, v in self.horse_speed_figs.items()}
         cloned.sectional_pars = {k: dict(v) for k, v in self.sectional_pars.items()}
         return cloned
 
@@ -142,6 +167,7 @@ class DynamicBayesianStateTracker:
             "tj_stats": self.tj_stats,
             "sire_stats": self.sire_stats,
             "horse_sectionals": self.horse_sectionals,
+            "horse_speed_figs": self.horse_speed_figs,
             "sectional_pars": self.sectional_pars,
         }
 
@@ -151,6 +177,9 @@ class DynamicBayesianStateTracker:
         self.sire_stats = {str(k): dict(v) for k, v in (data.get("sire_stats") or {}).items()}
         self.horse_sectionals = {
             str(k): [dict(x) for x in v] for k, v in (data.get("horse_sectionals") or {}).items()
+        }
+        self.horse_speed_figs = {
+            str(k): [float(x) for x in v] for k, v in (data.get("horse_speed_figs") or {}).items()
         }
         self.sectional_pars = {
             str(k): dict(v) for k, v in (data.get("sectional_pars") or {}).items()
@@ -171,11 +200,13 @@ class DynamicBayesianStateTracker:
         going: str = "好地",
         sire: str = "",
         trial_boost: float = 0.0,
+        penetrometer: Optional[float] = None,
+        hammer: Optional[float] = None,
     ) -> Dict[str, float]:
         dist_norm = (float(distance_m) - 1400.0) / 400.0
         is_hv = 1.0 if venue_code == "HV" else 0.0
         is_awt = 1.0 if "全天候" in (surface or "") else 0.0
-        wetness = encode_going_wetness(going)
+        wetness = encode_going_wetness(going, penetrometer=penetrometer, hammer=hammer, surface=surface)
         wet_pos = max(0.0, wetness)
 
         h_rec = self.horses.get(horse_code) if horse_code else None
@@ -278,6 +309,15 @@ class DynamicBayesianStateTracker:
             f400_edge = 0.0
             g_loss = 0.0
 
+        sf_bias = float(pop_bias.get("sf_bias", 0.0))
+        sf_hist = self.horse_speed_figs.get(horse_code) or []
+        if sf_hist:
+            w_sf = [0.55, 0.30, 0.15][: len(sf_hist)]
+            wsf_sum = max(1e-6, sum(w_sf))
+            var_speed_fig = (sum(ws * float(v) for ws, v in zip(w_sf, sf_hist)) / wsf_sum) - sf_bias
+        else:
+            var_speed_fig = 0.0
+
         return {
             "bayes_mu": round(max(-2.5, min(2.5, mu_proj)), 4),
             "bayes_dist_slope": round(max(-1.0, min(1.0, dist_term)), 4),
@@ -288,6 +328,7 @@ class DynamicBayesianStateTracker:
             "last400_par_edge": round(max(-0.90, min(0.90, l400_edge)), 4),
             "first400_par_edge": round(max(-0.90, min(0.90, f400_edge)), 4),
             "ground_loss_edge": round(max(-0.50, min(0.85, g_loss)), 4),
+            "variant_speed_fig": round(max(-0.85, min(0.85, var_speed_fig)), 4),
             "starts_known": starts_known,
         }
 
@@ -308,7 +349,15 @@ class DynamicBayesianStateTracker:
         dist_norm = (float(dist_m) - 1400.0) / 400.0
         is_hv = 1.0 if venue_code == "HV" else 0.0
         is_awt = 1.0 if "全天候" in surface else 0.0
-        wet_pos = max(0.0, encode_going_wetness(going))
+        wet_pos = max(
+            0.0,
+            encode_going_wetness(
+                going,
+                penetrometer=race_meta.get("penetrometer"),
+                hammer=race_meta.get("hammer"),
+                surface=surface,
+            ),
+        )
 
         pre_mus = []
         for o in runners_outcomes:
@@ -432,6 +481,12 @@ class DynamicBayesianStateTracker:
                     },
                 )
                 del hist[6:]
+
+            sf_val = o.get("variant_speed_fig")
+            if sf_val is not None:
+                sf_list = self.horse_speed_figs.setdefault(h_code, [])
+                sf_list.insert(0, round(max(-1.25, min(1.25, float(sf_val))), 4))
+                del sf_list[3:]
 
 
 # ---------------------------------------------------------------------------
@@ -720,8 +775,9 @@ class PlackettLuceGBDT:
         best_thresh = 0.0
 
         n_feats = x.shape[1]
+        feat_candidates = V3_GBDT_FEATURE_INDICES if n_feats == NUM_V3_FEATURES else range(n_feats)
         qs = np.linspace(0.08, 0.92, max_bins)
-        for f in range(n_feats):
+        for f in feat_candidates:
             col = x[:, f]
             # Strict Noise-Feature Guard: never split on constant or 1e-14 floating-point dust!
             if float(np.ptp(col)) < 1e-4:
@@ -866,6 +922,77 @@ class PlackettLuceGBDT:
 
 
 # ---------------------------------------------------------------------------
+# 3B. Online Microstructure & Barrier Trial Calibration Head (Incremental Per-Race SGD)
+# ---------------------------------------------------------------------------
+class OnlineMicrostructureHead:
+    """
+    Separate online Plackett-Luce linear calibration head operating strictly on
+    live-only microstructure & pre-race fitness columns (`trial_edge`, `odds_velocity`, `cross_pool_ratio - 1.0`),
+    updated immediately after every race settles so it learns without Train-Serving Skew.
+    """
+
+    DEFAULT_WEIGHTS: Tuple[float, float, float] = (0.35, 0.25, 0.30)
+
+    def __init__(self, state_dict: Optional[Dict[str, Any]] = None) -> None:
+        self.w = np.array(self.DEFAULT_WEIGHTS, dtype=np.float64)
+        self.bias_center = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        self.n_updates: int = 0
+        if state_dict:
+            self.load_dict(state_dict)
+
+    def export_dict(self) -> Dict[str, Any]:
+        return {
+            "w": [round(float(x), 5) for x in self.w.tolist()],
+            "n_updates": int(self.n_updates),
+        }
+
+    def load_dict(self, d: Dict[str, Any]) -> None:
+        raw_w = d.get("w")
+        if isinstance(raw_w, (list, tuple)) and len(raw_w) == 3:
+            self.w = np.clip(np.asarray(raw_w, dtype=np.float64), -0.25, 1.10)
+        self.n_updates = int(d.get("n_updates", 0))
+
+    def extract_matrix(self, X: np.ndarray) -> np.ndarray:
+        if X.shape[0] == 0:
+            return np.zeros((0, 3), dtype=np.float64)
+        m = X[:, LIVE_MICRO_INDICES].astype(np.float64) - self.bias_center[None, :]
+        # Clip extreme cross-pool ratios so outlier exotic support doesn't explode logits
+        m[:, 0] = np.clip(m[:, 0], -0.40, 0.60)
+        m[:, 1] = np.clip(m[:, 1], -0.60, 0.70)
+        m[:, 2] = np.clip(m[:, 2], -0.45, 0.90)
+        return m
+
+    def predict_residual(self, X: np.ndarray) -> np.ndarray:
+        if X.shape[0] == 0:
+            return np.zeros(0, dtype=np.float64)
+        Xm = self.extract_matrix(X)
+        raw = Xm @ self.w
+        return raw - float(np.mean(raw))
+
+    def update_race(
+        self,
+        X: np.ndarray,
+        base_logits: np.ndarray,
+        ord_idx: np.ndarray,
+        lr: float = 0.045,
+        l2_anchor: float = 0.05,
+        has_dead_heat: bool = False,
+    ) -> None:
+        if X.shape[0] < 3 or len(ord_idx) < 3 or has_dead_heat:
+            return
+        Xm = self.extract_matrix(X)
+        if float(np.sum(np.abs(Xm))) < 1e-6:
+            return
+        scores = base_logits + (Xm @ self.w)
+        _, g_pl, _ = PlackettLuceGBDT.plackett_luce_grad_hess(scores, ord_idx, top_k=3)
+        grad_w = Xm.T @ g_pl
+        prior_w = np.array(self.DEFAULT_WEIGHTS, dtype=np.float64)
+        w_new = (1.0 - l2_anchor) * (self.w - lr * np.clip(grad_w, -1.0, 1.0)) + l2_anchor * prior_w
+        self.w = np.clip(w_new, 0.0, 0.85)
+        self.n_updates += 1
+
+
+# ---------------------------------------------------------------------------
 # 4. Dual-Factor (Z_pace + Z_rail) Correlated + Antithetic 20,000 Monte Carlo
 # ---------------------------------------------------------------------------
 def run_heteroscedastic_monte_carlo(
@@ -878,6 +1005,7 @@ def run_heteroscedastic_monte_carlo(
     rail_loadings: Optional[List[float]] = None,
     n_sims: int = 20000,
     place_pays_three: bool = True,
+    return_paths: bool = False,
 ) -> Dict[str, Any]:
     """
     Dual-Factor Heteroscedastic Monte Carlo using Antithetic Variates:
@@ -1015,7 +1143,7 @@ def run_heteroscedastic_monte_carlo(
             h_trip = sorted([horse_nos[i_i], horse_nos[j_i], horse_nos[k_i]])
             tri_probs[f"{h_trip[0]}-{h_trip[1]}-{h_trip[2]}"] = cnt * inv_n
 
-    return {
+    out_dict: Dict[str, Any] = {
         "place_probs": place_probs,
         "qin_probs": qin_probs,
         "qpl_probs": qpl_probs,
@@ -1024,3 +1152,119 @@ def run_heteroscedastic_monte_carlo(
         "second_probs": [float(x) for x in second_counts],
         "third_probs": [float(x) for x in third_counts],
     }
+    if return_paths:
+        out_dict["mc_paths"] = {
+            "horse_nos": list(horse_nos),
+            "c1": c1.astype(np.uint8),
+            "c2": c2.astype(np.uint8),
+            "c3": c3.astype(np.uint8) if (place_pays_three and c3 is not None) else None,
+        }
+    return out_dict
+
+
+def optimize_portfolio_kelly(
+    mc_paths: Optional[Dict[str, Any]],
+    candidates: List[Dict[str, Any]],
+    bankroll: float,
+    kelly_frac: float,
+    max_race_budget: float,
+    min_bet_unit: float = 10.0,
+) -> List[float]:
+    """
+    Simultaneous Multi-Pool Portfolio Kelly Optimizer over 20,000 exact Monte Carlo rank paths (c1, c2, c3).
+    Solves: max_{f >= 0, sum f <= budget_pct} (1/M) * sum log(1 + sum_k f_k * R_{m,k})
+    via Projected Gradient Ascent, automatically reducing stakes when WIN/PLA/QIN/QPL/FCT/TRI overlap
+    on the same contenders rather than using hardcoded overlap penalties.
+    """
+    k_cnt = len(candidates)
+    if k_cnt == 0 or bankroll <= 0.0:
+        return []
+    fallback = [min(float(c.get("cap_hkd", max_race_budget)), max(0.0, float(c.get("single_kelly_hkd", 0.0)))) for c in candidates]
+    if not mc_paths or mc_paths.get("c1") is None:
+        return fallback
+
+    horse_nos = list(mc_paths.get("horse_nos") or [])
+    idx_by_no = {int(h): i for i, h in enumerate(horse_nos)}
+    c1 = np.asarray(mc_paths["c1"], dtype=np.int32)
+    c2 = np.asarray(mc_paths["c2"], dtype=np.int32)
+    c3_raw = mc_paths.get("c3")
+    c3 = np.asarray(c3_raw, dtype=np.int32) if c3_raw is not None else None
+    m_sims = len(c1)
+    if m_sims < 100 or not idx_by_no:
+        return fallback
+
+    R = np.full((m_sims, k_cnt), -1.0, dtype=np.float64)
+    caps_pct = np.zeros(k_cnt, dtype=np.float64)
+
+    for k, cand in enumerate(candidates):
+        ptype = str(cand.get("pool_type") or "")
+        s_key = str(cand.get("selection_key") or "")
+        odds = max(1.05, float(cand.get("odds") or 2.0))
+        cap_hkd = min(max_race_budget, float(cand.get("cap_hkd", max_race_budget)))
+        caps_pct[k] = max(0.0, cap_hkd / bankroll)
+        nos = [idx_by_no.get(int(x), -1) for x in s_key.replace(">", "-").replace(",", "-").split("-") if x.strip().isdigit()]
+        if not nos or any(x < 0 for x in nos):
+            continue
+
+        if ptype == "WIN" and len(nos) == 1:
+            hit = c1 == nos[0]
+        elif ptype == "PLACE" and len(nos) == 1:
+            i0 = nos[0]
+            hit = (c1 == i0) | (c2 == i0) | (c3 == i0) if c3 is not None else ((c1 == i0) | (c2 == i0))
+        elif ptype == "QUINELLA" and len(nos) == 2:
+            a, b = nos[0], nos[1]
+            hit = ((c1 == a) & (c2 == b)) | ((c1 == b) & (c2 == a))
+        elif ptype == "PLACE_QUINELLA" and len(nos) == 2 and c3 is not None:
+            a, b = nos[0], nos[1]
+            has_a = (c1 == a) | (c2 == a) | (c3 == a)
+            has_b = (c1 == b) | (c2 == b) | (c3 == b)
+            hit = has_a & has_b
+        elif ptype == "FORECAST" and len(nos) == 2:
+            hit = (c1 == nos[0]) & (c2 == nos[1])
+        elif ptype == "TRIO" and len(nos) == 3 and c3 is not None:
+            a, b, c = nos[0], nos[1], nos[2]
+            has_a = (c1 == a) | (c2 == a) | (c3 == a)
+            has_b = (c1 == b) | (c2 == b) | (c3 == b)
+            has_c = (c1 == c) | (c2 == c) | (c3 == c)
+            hit = has_a & has_b & has_c
+        else:
+            hit = np.zeros(m_sims, dtype=bool)
+        R[hit, k] = odds - 1.0
+
+    # Second-order damped Newton Projected Ascent over simulated paths (converges in ~20 steps across 1.5x..40x odds!)
+    eff_scale = max(0.10, min(0.65, float(kelly_frac)))
+    total_cap_full = min(0.65, (max_race_budget / bankroll) / max(0.10, eff_scale))
+    f_caps = np.array(
+        [caps_pct[k] / max(0.10, eff_scale) * math.sqrt(max(0.25, float(candidates[k].get("pool_mult", 1.0)))) for k in range(k_cnt)],
+        dtype=np.float64,
+    )
+    # Initialize at clipped diagonal variance Kelly estimate
+    mean_r = np.mean(R, axis=0)
+    var_r = np.maximum(0.05, np.mean(R * R, axis=0))
+    f = np.clip((mean_r / var_r) * 0.5, 0.0, f_caps)
+    if np.sum(f) > total_cap_full and np.sum(f) > 0:
+        f *= total_cap_full / float(np.sum(f))
+
+    for it in range(24):
+        wealth = np.maximum(0.10, 1.0 + R @ f)
+        r_scaled = R / wealth[:, None]
+        grad = np.mean(r_scaled, axis=0)
+        hess_diag = np.maximum(0.08, np.mean(r_scaled * r_scaled, axis=0))
+        damp = 0.55 if it < 8 else 0.35
+        f = f + damp * (grad / hess_diag)
+        f = np.clip(f, 0.0, f_caps)
+        s_f = float(np.sum(f))
+        if s_f > total_cap_full and s_f > 0:
+            f *= total_cap_full / s_f
+
+    stakes: List[float] = []
+    running_sum = 0.0
+    for k, cand in enumerate(candidates):
+        raw_hkd = bankroll * float(f[k]) * eff_scale
+        cap_hkd = float(cand.get("cap_hkd", max_race_budget))
+        s_hkd = min(cap_hkd, max(0.0, max_race_budget - running_sum), round(raw_hkd, -1))
+        if s_hkd < min_bet_unit:
+            s_hkd = 0.0
+        stakes.append(s_hkd)
+        running_sum += s_hkd
+    return stakes
