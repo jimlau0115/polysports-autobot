@@ -4,8 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="dark" />
-  <title>HKJC 顧鳴高 &amp; Bill Benter 2.0 實時賽馬量化分析與自進化系統</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261129_hkjc_v9" />
+  <title>HKJC 顧鳴高 &amp; Bill Benter 3.0 實時賽馬量化分析與自進化系統</title>
+  <link rel="stylesheet" href="/static/styles.css?v=20261129_hkjc_v10" />
 </head>
 <body>
   <!-- =================================================================== -->
@@ -17,9 +17,9 @@
         <div class="brand-logo" aria-hidden="true">🏇</div>
         <div>
           <div class="brand-title-row">
-            <h1 class="brand-title">HKJC Quant 2.0</h1>
+            <h1 class="brand-title">HKJC Quant 3.0</h1>
             <span class="badge badge-accent" id="hkjc-meeting-pill">載入馬會實時賽事中...</span>
-            <span class="badge badge-success" id="hkjc-version-pill">v2.0.0</span>
+            <span class="badge badge-success" id="hkjc-version-pill">v3.0.0</span>
           </div>
           <p class="brand-subtitle">
             香港時間 <span id="header-hkt-clock" class="mono-num">--:--:--</span>
@@ -72,7 +72,7 @@
             <div class="kpi-links">
               <button type="button" id="hkjc-reset-day-btn" class="btn-link" title="重置本賽日注單並從第 1 場重新驗證，保留目前已進化的模型權重">重跑本賽日(保留模型)</button>
               <span class="dot-sep">·</span>
-              <button type="button" id="hkjc-reset-all-btn" class="btn-link" title="完全重置注單與模型權重回初始 v2.0.0">重置回 v2.0</button>
+              <button type="button" id="hkjc-reset-all-btn" class="btn-link" title="完全重置注單與模型權重回初始 v3.0.0">重置回 v3.0</button>
             </div>
           </div>
           <div class="kpi-equity-input-row">
@@ -120,10 +120,10 @@
         </div>
       </article>
 
-      <!-- KPI 3: Benter 2.0 vs Classical Benter 1.0 Calibration -->
+      <!-- KPI 3: Benter 3.0 vs Classical Benter 1.0 Calibration -->
       <article class="kpi-card">
         <div class="kpi-header">
-          <span class="kpi-label">🧬 當日 Benter 2.0 預測優勢</span>
+          <span class="kpi-label">🧬 當日 Benter 3.0 預測優勢</span>
           <span class="badge badge-accent" id="hkjc-kpi-progress-badge">已進化 0 / 11 場</span>
         </div>
         <div class="kpi-value" id="hkjc-kpi-hit-summary">等待完賽對比</div>
@@ -195,7 +195,7 @@
                   <th>馬號 / 馬名 / 騎練</th>
                   <th>檔位 / 負磅 / 評分 / 近績</th>
                   <th>核心量化信號 (速指 / 際遇 / 戰意 / 聰明錢)</th>
-                  <th>勝率：進化 2.0 vs 1.0 &amp; 入位率</th>
+                  <th>勝率：進化 3.0 vs 1.0 &amp; 入位率</th>
                   <th>馬會實時賠率 (獨贏 / 位置)</th>
                   <th class="text-right">期望值 (+EV) &amp; 投注策略</th>
                 </tr>
@@ -209,12 +209,12 @@
           </div>
         </section>
 
-        <!-- D. Top-4 Discounted Harville Exotic Value Cards (Quinella 連贏 / Place Quinella 位置Q / Forecast 二重彩 / Trio 單T) -->
+        <!-- D. Top-4 Heteroscedastic Monte Carlo Exotic Value Cards (Quinella / QPL / Forecast / Trio) -->
         <section class="panel exotic-panel">
           <div class="panel-header">
             <div class="panel-title-row">
-              <h2 class="panel-title">🎯 複式彩池高期望值策略（馬會實時連贏 QIN / 位置Q QPL / 二重彩 FCT / 單T TRI 賠率 × Discounted Harville 定價）</h2>
-              <span class="badge badge-accent">鎖定主力互串 &amp; 強膽拖腳</span>
+              <h2 class="panel-title">🎯 複式彩池高期望值策略（馬會實時連贏 QIN / 位置Q QPL / 二重彩 FCT / 單T TRI × 萬次異方差蒙地卡羅模擬定價）</h2>
+              <span class="badge badge-accent">萬次模擬分布 × 鎖定主力強膽</span>
             </div>
           </div>
           <div id="hkjc-exotic-grid" class="exotic-grid">
@@ -311,7 +311,7 @@
       <div class="modal-header">
         <div>
           <h3 id="hkjc-tg-title">✈️ Telegram 每場賽前投注策略 &amp; 賽後進化自動推播設定</h3>
-          <p class="modal-subtitle">綁定後，系統會在每一場開跑前及上一場完賽升級後，自動將最新 Benter 2.0 投注策略發送至您的 Telegram</p>
+          <p class="modal-subtitle">綁定後，系統會在每一場開跑前及上一場完賽升級後，自動將最新 Benter 3.0 投注策略發送至您的 Telegram</p>
         </div>
         <button type="button" id="close-tg-modal-btn" class="btn-icon" aria-label="關閉視窗">✕</button>
       </div>

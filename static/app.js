@@ -102,7 +102,7 @@
       $("hkjc-meeting-pill").textContent = `${meeting.date || ""} ${meeting.venue_name || "沙田"} (${races.length}場${invStr})`;
     }
     if ($("hkjc-version-pill")) {
-      $("hkjc-version-pill").textContent = `模型 v${mState.version || "2.0.0"}`;
+      $("hkjc-version-pill").textContent = `模型 v${mState.version || "3.0.0"}`;
     }
     if ($("hkjc-sync-status-text")) {
       const srcLabel =
@@ -187,9 +187,9 @@
         const ll1 = Number(port.avg_log_loss_benter1 || 0).toFixed(3);
         const impNum = Number(ll1) > 0 ? ((Number(ll1) - Number(ll2)) / Number(ll1)) * 100 : 0;
         const impTag = impNum >= 0 ? `優化 +${impNum.toFixed(1)}%` : `差值 ${impNum.toFixed(1)}%`;
-        $("hkjc-kpi-logloss-sub").innerHTML = `對數損失：<strong class="mono-num" style="color:${impNum >= 0 ? "#34d399" : "#fda4af"};">2.0版 ${ll2}</strong> vs 1.0版 ${ll1} (${impTag})`;
+        $("hkjc-kpi-logloss-sub").innerHTML = `對數損失：<strong class="mono-num" style="color:${impNum >= 0 ? "#34d399" : "#fda4af"};">3.0版 ${ll2}</strong> vs 1.0版 ${ll1} (${impTag})`;
       } else {
-        $("hkjc-kpi-logloss-sub").textContent = "每場完賽後自動對比 Benter 2.0 與 1.0 對數損失";
+        $("hkjc-kpi-logloss-sub").textContent = "每場完賽後自動對比 Benter 3.0 與 1.0 對數損失";
       }
     }
 
@@ -423,7 +423,7 @@
                       <div style="font-size:11px;color:#93c5fd;margin-top:2px;">📋 競賽事件：${escapeHtml(fin.steward_incident)}</div>
                     </div>
                     <div class="mono-num" style="text-align:right;font-size:11.5px;white-space:nowrap;">
-                      <div>2.0勝率: <strong style="color:#34d399;">${(fin.benter2_prob * 100).toFixed(1)}%</strong></div>
+                      <div>3.0勝率: <strong style="color:#34d399;">${(fin.benter2_prob * 100).toFixed(1)}%</strong></div>
                       <div style="color:#94a3b8;">賠率: ${fin.market_win_odds}x</div>
                     </div>
                   </div>
@@ -503,7 +503,7 @@
               <div style="display:flex;align-items:center;flex-wrap:wrap;gap:4px;">
                 <span class="hkjc-horse-num-pill">${r.horse_no}</span>
                 <strong>${escapeHtml(r.horse_name_ch)}</strong>
-                <span class="badge badge-outline" style="font-size:10px;">2.0排#${rankIdx + 1}</span>
+                <span class="badge badge-outline" style="font-size:10px;">3.0排#${rankIdx + 1}</span>
                 ${finBadge}
               </div>
               <div style="font-size:11.5px;color:#94a3b8;margin-top:3px;">
@@ -525,20 +525,20 @@
             <td>
               <div>${signalsHtml}</div>
               <div style="font-size:11px;color:#94a3b8;margin-top:3px;">
-                ${escapeHtml(r.style_label)} · 波動 σ=${r.sigma_hetero} · 跨池聰明錢 ${r.cross_pool_ratio}x
+                ${escapeHtml(r.style_label)} · MC波動=${r.mc_sigma || r.sigma_hetero} · μ=${r.bayes_mu !== undefined ? (r.bayes_mu >= 0 ? "+" : "") + Number(r.bayes_mu).toFixed(2) : "0.00"} · 聰明錢 ${r.cross_pool_ratio}x
               </div>
             </td>
 
             <td class="mono-num">
               <div style="font-size:13px;">
                 獨贏: <strong style="color:#34d399;">${(r.benter2_prob * 100).toFixed(1)}%</strong>
-                <small style="color:#94a3b8;">(1.0版 ${(r.benter1_prob * 100).toFixed(1)}%, ${edgeStr})</small>
+                <small style="color:#94a3b8;">(1.0 ${(r.benter1_prob * 100).toFixed(1)}%, ${edgeStr})</small>
               </div>
               <div class="prob-bar-track">
                 <div class="prob-bar-fill" style="width:${Math.min(100, r.benter2_prob * 220)}%"></div>
               </div>
               <div style="font-size:11.5px;color:#93c5fd;margin-top:3px;">
-                入位率: <strong>${(r.benter2_place_prob * 100).toFixed(1)}%</strong> · 公眾: ${(r.public_prob * 100).toFixed(1)}%
+                MC入位: <strong>${(r.benter2_place_prob * 100).toFixed(1)}%</strong> · GBDT純基本:${r.p_fund_gbdt ? (r.p_fund_gbdt * 100).toFixed(1) : "--"}% · 公眾:${(r.public_prob * 100).toFixed(1)}%
               </div>
             </td>
 
@@ -609,7 +609,7 @@
               </div>
               <div style="font-size:14px;font-weight:700;margin-bottom:4px;">${escapeHtml(ex.selection_label)}</div>
               <div class="mono-num" style="font-size:12px;color:#cbd5e1;">
-                2.0 命中率: <strong style="color:#34d399;">${(ex.benter2_prob * 100).toFixed(1)}%</strong> ·
+                3.0 MC命中率: <strong style="color:#34d399;">${(ex.benter2_prob * 100).toFixed(1)}%</strong> ·
                 馬會實時賠率: <strong style="color:#fbbf24;">${ex.market_odds} 倍</strong>
               </div>
               <div style="font-size:11px;color:#94a3b8;margin-top:4px;">${escapeHtml(ex.rationale)}</div>
@@ -669,7 +669,7 @@
         ${jpVal > 0 ? `<span class="badge badge-warning mono-num">💰 官方多寶 ${fmtHkd(jpVal)}</span>` : ""}
         ${estVal > 0 ? `<span class="badge badge-success mono-num">🏆 頭獎估計派彩 ${fmtHkd(estVal)}</span>` : ""}
         <span class="badge badge-outline mono-num">即時彩池投注額 ${fmtHkd(invVal)}</span>
-        <span class="badge badge-outline mono-num">模型版本 v${escapeHtml(tt.model_version || "2.0.0")}</span>
+        <span class="badge badge-outline mono-num">模型版本 v${escapeHtml(tt.model_version || "3.0.0")}</span>
         ${tt.official_dividends?.TT ? `<span class="badge badge-success mono-num">🏁 官方三T派彩 HK$${Number(tt.official_dividends.TT.dividend_per_10).toLocaleString()}</span>` : ""}
         ${tt.official_dividends?.TT_CONSOL ? `<span class="badge badge-warning mono-num">🎖️ 安慰獎 HK$${Number(tt.official_dividends.TT_CONSOL.dividend_per_10).toLocaleString()}</span>` : ""}
       </div>
@@ -892,7 +892,7 @@
               <span class="badge ${pnl >= 0 ? "badge-success" : "badge-danger"} mono-num">${fmtHkd(pnl, true)}</span>
             </div>
             <div class="mono-num" style="font-size:11px;color:#cbd5e1;margin-top:4px;">
-              2.0損失 <strong style="color:#34d399;">${Number(ev.benter2_log_loss).toFixed(3)}</strong> vs 1.0損失 ${Number(ev.benter1_log_loss).toFixed(3)}
+              3.0損失 <strong style="color:#34d399;">${Number(ev.benter2_log_loss).toFixed(3)}</strong> vs 1.0損失 ${Number(ev.benter1_log_loss).toFixed(3)}
             </div>
             ${flaws
               .slice(0, 2)
@@ -1266,7 +1266,7 @@
         const res = await apiPost("/api/hkjc/reset", { reset_model_weights: true });
         selectedRaceId = res.hkjc?.next_open_race_id || null;
         renderHkjc(res.hkjc);
-        showToast("🔄 已完全重置注單與模型權重回初始 v2.0.0！");
+        showToast("🔄 已完全重置注單與模型權重回初始 v3.0.0！");
       } catch (err) {
         showToast(`❌ ${err.message}`);
       }
