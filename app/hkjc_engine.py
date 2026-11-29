@@ -385,7 +385,7 @@ DEFAULT_HKJC_CONFIG: Dict[str, Any] = {
 }
 
 DEFAULT_MODEL_STATE: Dict[str, Any] = {
-    "version": "3.4.0",
+    "version": "3.5.0",
     "generation": 0,
     "races_learned": 0,
     "offline_pretrained_races": 1101,          # 真實過去兩馬季 (2025/26-26/27) 112賽日 1,101場＋13,893筆單馬歷史評分預訓練
@@ -398,12 +398,13 @@ DEFAULT_MODEL_STATE: Dict[str, Any] = {
         "w_hetero_mc": 0.12,        # 異方差潛在表現分佈 + 萬次蒙地卡羅位置/連環彩模擬
         "w_microstructure": 0.12,   # T-15m臨場賠率流速 + 跨彩池聰明錢比值 + 官方落飛幅度
     },
-    "v3_gbdt_weight": 0.14,         # Stage-2 GBDT殘差融合權重 (隨實戰表現緩慢進化)
-    "v3_attn_weight": 0.12,         # Stage-2 SetCrossHorseAttention交互融合權重
+    "v3_gbdt_weight": 0.20,         # Stage-2 GBDT殘差融合權重 (隨實戰表現緩慢進化)
+    "v3_attn_weight": 0.05,         # Stage-2 SetCrossHorseAttention交互融合權重
     "theta_2": 0.81,                # Posterior MC equivalent 2nd-place calibration
     "theta_3": 0.71,                # Posterior MC equivalent 3rd-place calibration
     "day_draw_bias": 0.0,           # Fast Intraday Layer: 當日彎道檔位偏差 (- = 利內檔, + = 利外檔)
     "day_pace_bias": 0.0,           # Fast Intraday Layer: 當日步速跑法偏差 (- = 利前領, + = 利後追)
+    "day_track_variant": 0.0,       # Fast Intraday Layer: 當日跑道快慢指數 (- = 場地偏快, + = 場地偏慢秒數)
     "intraday_jockey_form": {},     # Fast Intraday Layer: 當日騎師臨場表現殘差 (Actual vs Expected)
     "intraday_trainer_form": {},    # Fast Intraday Layer: 當日練馬師臨場表現殘差
     "cumulative_metrics": {
@@ -619,7 +620,7 @@ class HkjcQuantEngine:
         self._v3_attn = SetCrossHorseAttention()
         self._v3_gbdt = PlackettLuceGBDT()
         self._v3_micro_head = OnlineMicrostructureHead()
-        self._v3_stage2: Dict[str, float] = {"gamma_mkt": 0.992, "gamma_fund": 0.08, "gamma_attn": 0.05}
+        self._v3_stage2: Dict[str, float] = {"gamma_mkt": 0.995, "gamma_fund": 0.20, "gamma_attn": 0.05, "gamma_comp": 0.55, "inv_temp": 0.97}
         self.bayes_tracker = DynamicBayesianStateTracker()
         self._load_v3_artifacts()
 
@@ -712,7 +713,7 @@ class HkjcQuantEngine:
             pass
 
     def _archive_prerace_features(self, race: Dict[str, Any], features_mat: np.ndarray, pub_probs: List[float]) -> None:
-        """Archives pre-race 33-dim live features (Trials, TrackWork, Multi-Pool Odds, Sectionals) for rolling joint retraining."""
+        """Archives pre-race 37-dim live features (Trials, TrackWork, Multi-Pool Odds, Sectionals, Gear/Weight/Variant) for rolling joint retraining."""
         m_date = str(self.meeting_info.get("date") or "")
         race_id = str(race.get("race_id") or "")
         if not race_id or not m_date or race.get("status") == "SETTLED":
@@ -720,7 +721,7 @@ class HkjcQuantEngine:
         if not race.get("has_live_odds"):
             return
         mins_post = race.get("minutes_to_post")
-        if mins_post is not None and mins_post > 20.0:
+        if mins_post is not None and mins_post > 60.0:
             return
         runners = race.get("runners") or []
         now = utc_now_iso()
@@ -788,7 +789,7 @@ class HkjcQuantEngine:
                         continue
                     mlp_r = np.array([float(x["mkt_log_prob"]) for x in r_rows], dtype=np.float64)
                     ord_idx = np.argsort([int(x["outcome_pos"]) for x in r_rows], kind="mergesort")
-                    # Reconstruct 8 permutation-equivariant tokens directly from archived X_r columns
+                    # Reconstruct 10 permutation-equivariant tokens directly from archived X_r columns
                     tokens_r = np.column_stack([
                         X_r[:, 19],  # gs_z
                         X_r[:, 14],  # draw_norm
@@ -798,13 +799,15 @@ class HkjcQuantEngine:
                         X_r[:, 4],   # form_score
                         X_r[:, 5],   # last400_par_edge
                         X_r[:, 11],  # weight_diff_z
+                        X_r[:, 28],  # first400_par_edge
+                        X_r[:, 30],  # going_wetness
                     ])
                     attn_items.append({"X": X_r, "tokens": tokens_r, "ord_idx": ord_idx})
                     train_tuples.append((X_r, mlp_r, ord_idx))
 
                 if len(train_tuples) < 40:
                     return False
-                new_attn = SetCrossHorseAttention(self._v3_attn.export_dict())
+                new_attn = SetCrossHorseAttention(self._v3_attn.export_dict(), d_in=10)
                 new_attn.fit_analytical_adamw(attn_items, epochs=10, lr=0.006, weight_decay=0.0015)
                 for it_idx, it in enumerate(attn_items):
                     sa, cg = new_attn.forward(it["tokens"])
@@ -1111,7 +1114,11 @@ class HkjcQuantEngine:
                     ver_s = str(ms_existing.get("version", ""))
                     if ver_s.startswith("2.") or ver_s.startswith("3."):
                         gen_n = int(ms_existing.get("generation", 0))
-                        ms_existing["version"] = f"3.{gen_n}.1"
+                        if ver_s < "3.5":
+                            ms_existing["version"] = f"3.5.{gen_n}"
+                            ms_existing["v3_gbdt_weight"] = DEFAULT_MODEL_STATE["v3_gbdt_weight"]
+                            ms_existing["v3_attn_weight"] = DEFAULT_MODEL_STATE["v3_attn_weight"]
+                            ms_existing.setdefault("day_track_variant", 0.0)
                         ms_existing["offline_pretrained_races"] = DEFAULT_MODEL_STATE["offline_pretrained_races"]
                         ms_existing["updated_at"] = utc_now_iso()
                         conn.execute(
@@ -1909,6 +1916,7 @@ class HkjcQuantEngine:
             m_state["active_meeting_date"] = m_date
             m_state["day_draw_bias"] = 0.0
             m_state["day_pace_bias"] = 0.0
+            m_state["day_track_variant"] = 0.0
             m_state["intraday_jockey_form"] = {}
             m_state["intraday_trainer_form"] = {}
             self._save_model_state(m_state)
@@ -2587,6 +2595,7 @@ class HkjcQuantEngine:
         theta_3 = float(model_state.get("theta_3", 0.71))
         day_draw_bias = float(model_state.get("day_draw_bias", 0.0))
         day_pace_bias = float(model_state.get("day_pace_bias", 0.0))
+        day_track_variant = max(-1.5, min(1.5, float(model_state.get("day_track_variant", 0.0))))
         intraday_jockey = model_state.get("intraday_jockey_form") or {}
         intraday_trainer = model_state.get("intraday_trainer_form") or {}
         shrinkage_alpha = float(cfg.get("bayesian_shrinkage_alpha", 0.20))
@@ -2683,7 +2692,7 @@ class HkjcQuantEngine:
         mean_gs = float(np.mean(gs_arr))
         std_gs = max(5.0, float(np.std(gs_arr)))
 
-        v3_tokens = np.zeros((n, 8), dtype=np.float64)
+        v3_tokens = np.zeros((n, 10), dtype=np.float64)
         X_v3 = np.zeros((n, NUM_V3_FEATURES), dtype=np.float64)
 
         for idx, r in enumerate(runners):
@@ -2698,6 +2707,11 @@ class HkjcQuantEngine:
             p_qin_mkt_tmp = max(0.005, r.get("qin_marginal_prob") or p_win_mkt_tmp)
             cpr_tmp = 0.55 * (p_qin_mkt_tmp / p_win_mkt_tmp) + 0.45 * (p_pla_mkt_tmp / p_win_mkt_tmp)
             style_closer_tend = (62.0 - gs_arr[idx]) / 20.0
+            gear_chg_val = 1.0 if re.search(r"[12]", str(r.get("gear_info") or "")) else 0.0
+            bw_delta_z = max(-2.25, min(2.25, float(r.get("body_weight_delta") or 0) / 20.0))
+            j_hot_i = float(intraday_jockey.get(r["jockey"], 0.0))
+            t_hot_i = float(intraday_trainer.get(r["trainer"], 0.0))
+            hot_hand_i = max(-1.0, min(1.0, 0.60 * j_hot_i + 0.40 * t_hot_i))
 
             v3_tokens[idx] = [
                 gs_z,
@@ -2708,6 +2722,8 @@ class HkjcQuantEngine:
                 float(r["form_score"]),
                 bp["last400_par_edge"],
                 w_z,
+                bp["first400_par_edge"],
+                wetness_f,
             ]
             X_v3[idx, 0] = 0.0
             X_v3[idx, 1] = 0.0
@@ -2740,6 +2756,10 @@ class HkjcQuantEngine:
             X_v3[idx, 30] = wetness_f
             X_v3[idx, 31] = bp["bayes_wet_pref"]
             X_v3[idx, 32] = bp["sire_alpha"]
+            X_v3[idx, 33] = gear_chg_val
+            X_v3[idx, 34] = bw_delta_z
+            X_v3[idx, 35] = day_track_variant
+            X_v3[idx, 36] = hot_hand_i
 
         set_attn_arr, early_cong_arr = self._v3_attn.forward(v3_tokens)
         X_v3[:, 24] = set_attn_arr
@@ -2755,9 +2775,9 @@ class HkjcQuantEngine:
         gbdt_exps = np.exp(np.clip(gbdt_res_centered - max_gb, -30.0, 30.0))
         p_gbdt_probs = gbdt_exps / max(1e-12, float(np.sum(gbdt_exps)))
 
-        # 3. Classical Benter 1.0 Logit Utility vs Gu-Benter 3.1 Stage-2 Calibrated Ensemble
+        # 3. Classical Benter 1.0 Logit Utility vs Gu-Benter 3.5 Orthogonal Stage-2 Calibrated Ensemble
         b1_logits: List[float] = []
-        b2_logits: List[float] = []
+        stage2_raw_rows: List[Tuple[float, float, float, float, float, float]] = []
         sf_valid = sorted([float(b.get("variant_speed_fig") or 0.0) for b in bayes_priors if abs(float(b.get("variant_speed_fig") or 0.0)) > 1e-4])
         med_var_sf = sf_valid[len(sf_valid) // 2] if sf_valid else 0.0
 
@@ -2961,11 +2981,8 @@ class HkjcQuantEngine:
                 + weights["w_hetero_mc"] * (s_hetero * 2.5)
                 + weights["w_microstructure"] * (s_micro * 3.0)
             )
-            # Gu-Benter 3.3 Orthogonal Residual Stage-2 Calibrated Logit Fusion:
-            # Market Prior (gamma_mkt) + 28-feat GBDT (gamma_fund) + SetAttention (gamma_attn) +
-            # OnlineMicrostructureHead (trial/velocity/cpr) + Fast-Intraday Bias Composite (scaled orthogonally)
-            # Conditional Short-Favorite Trap Penalty: ONLY dampen <2.8x favorites with genuine structural hazards
-            # (narrow pocket draw 1, weak model score, slump, or negative smart-money ratio) — never healthy anchors!
+            # Gu-Benter 3.5 Gram-Schmidt Orthogonal Stage-2 Calibrated Logit Fusion:
+            # Market Prior + Orthogonalized Heuristic Delta + 32-feat GBDT + 10-dim SetAttention + OnlineMicrostructureHead
             eff_pub_log = math.log(max(1e-4, pub_probs[idx]))
             has_fav_hazard = (
                 (is_hv_narrow_c and draw == 1)
@@ -2983,17 +3000,29 @@ class HkjcQuantEngine:
                 flb_adj = 0.04
             else:
                 flb_adj = 0.0
-            eff_gamma_mkt = min(0.995, max(0.96, float(self._v3_stage2.get("gamma_mkt", 0.990))))
-            inv_temp = min(1.02, max(0.90, float(self._v3_stage2.get("inv_temp", 0.96))))
-            base_gf = float(self._v3_stage2.get("gamma_fund", 0.12))
-            base_ga = float(self._v3_stage2.get("gamma_attn", 0.10))
-            gbdt_meta_w = max(0.08, min(0.16, base_gf + (float(model_state.get("v3_gbdt_weight", 0.14)) - 0.14) * 0.30))
-            attn_meta_w = max(0.06, min(0.14, max(0.09, base_ga) + (float(model_state.get("v3_attn_weight", 0.12)) - 0.12) * 0.30))
+            eff_gamma_mkt = min(0.998, max(0.95, float(self._v3_stage2.get("gamma_mkt", 0.995))))
+            inv_temp = min(1.02, max(0.90, float(self._v3_stage2.get("inv_temp", 0.97))))
+            base_gf = float(self._v3_stage2.get("gamma_fund", 0.20))
+            base_ga = float(self._v3_stage2.get("gamma_attn", 0.05))
+            gbdt_meta_w = max(0.06, min(0.35, base_gf + (float(model_state.get("v3_gbdt_weight", 0.20)) - 0.20) * 0.30))
+            attn_meta_w = max(0.03, min(0.20, base_ga + (float(model_state.get("v3_attn_weight", 0.05)) - 0.05) * 0.30))
             gbdt_term = float(gbdt_res_centered[idx]) * gbdt_meta_w if len(gbdt_res_centered) > idx else 0.0
             attn_term = float(set_attn_arr[idx]) * attn_meta_w if len(set_attn_arr) > idx else 0.0
-            micro_term = float(micro_res_centered[idx]) * 0.35 if len(micro_res_centered) > idx else 0.0
-            b2_u = (eff_gamma_mkt * eff_pub_log + 0.52 * fundamental_composite + gbdt_term + attn_term + micro_term + flb_adj) * inv_temp
-            b2_logits.append(b2_u)
+            micro_term = float(micro_res_centered[idx]) * 0.30 if len(micro_res_centered) > idx else 0.0
+            stage2_raw_rows.append((eff_pub_log, fundamental_composite, gbdt_term, attn_term, micro_term, flb_adj))
+
+        # Deterministic orthogonal residualization removes GBDT/Attention overlap without 12-runner OLS variance
+        comp_raw_arr = np.array([row[1] for row in stage2_raw_rows], dtype=np.float64)
+        comp_c = comp_raw_arr - float(np.mean(comp_raw_arr)) if len(comp_raw_arr) else comp_raw_arr
+        g_col = np.asarray(gbdt_res_centered[:n], dtype=np.float64) if len(gbdt_res_centered) >= n else np.zeros(n, dtype=np.float64)
+        a_col = np.asarray(set_attn_arr[:n], dtype=np.float64) if len(set_attn_arr) >= n else np.zeros(n, dtype=np.float64)
+        comp_ortho = np.clip(comp_c - 0.42 * g_col - 0.15 * a_col, -1.25, 1.25)
+
+        gamma_comp = min(0.60, max(0.18, float(self._v3_stage2.get("gamma_comp", 0.36))))
+        b2_logits: List[float] = [
+            (eff_gamma_mkt * p_eff_log + gamma_comp * float(comp_ortho[idx]) + g_t + a_t + m_t + flb_t) * inv_temp
+            for idx, (p_eff_log, _, g_t, a_t, m_t, flb_t) in enumerate(stage2_raw_rows)
+        ]
 
         max_b1 = max(b1_logits)
         b1_exps = [math.exp(u - max_b1) for u in b1_logits]
@@ -3091,6 +3120,7 @@ class HkjcQuantEngine:
         mean_rl = sum(raw_rail_loads) / max(1, len(raw_rail_loads))
         mc_rail_loads = [round(max(-0.38, min(0.38, v - mean_rl)), 3) for v in raw_rail_loads]
 
+        place_damp = min(0.90, max(0.78, float(model_state.get("theta_2", 0.81)) * 1.04))
         mc_res = run_heteroscedastic_monte_carlo(
             race_id=str(race.get("race_id") or f"RACE_{race.get('race_no', 1)}"),
             horse_nos=horse_nos_list,
@@ -3102,6 +3132,7 @@ class HkjcQuantEngine:
             n_sims=20000,
             place_pays_three=place_pays_three,
             return_paths=True,
+            place_temp_damp=place_damp,
         )
         race["_mc_paths"] = mc_res.pop("mc_paths", None)
         mc_place_probs = mc_res["place_probs"]
@@ -3159,9 +3190,9 @@ class HkjcQuantEngine:
             m_pla_odds = r["market_place_odds"]
 
             raw_mc_place = float(mc_place_probs.get(int(r["horse_no"]), p_b2))
-            # Blend 20,000-trial Antithetic Monte Carlo place prob with HKJC live Place pool consensus
+            # Calibrated blend: 82% damped-entropy Monte Carlo place prob + 18% HKJC live Place pool consensus
             mkt_pla_imp = min(0.92, 0.825 / max(1.05, m_pla_odds))
-            p_top_place = min(0.95, 0.78 * raw_mc_place + 0.22 * mkt_pla_imp)
+            p_top_place = min(0.94, 0.82 * raw_mc_place + 0.18 * mkt_pla_imp)
 
             # Predicted Closing Odds Discount Model:
             # Estimate expected closing pool dilution before jump for live-steaming / high cross-pool runners
@@ -3187,8 +3218,9 @@ class HkjcQuantEngine:
             raw_win_s = round(min(single_cap, bankroll * k_win * kelly_frac * dilution_damp), -1)
             rec_win_stake = max(min_bet_unit, raw_win_s) if k_win > 0 else 0.0
 
+            min_ev_pla = max(6.0, min_ev_win * 1.2)
             b_pla = max(0.20, pred_close_pla - 1.0)
-            k_pla = max(0.0, (p_top_place * (b_pla + 1.0) - 1.0) / b_pla) if place_ev_pct >= min_ev_win else 0.0
+            k_pla = max(0.0, (p_top_place * (b_pla + 1.0) - 1.0) / b_pla) if place_ev_pct >= min_ev_pla else 0.0
             pla_cap = max(30.0, min(1200.0, round(bankroll * 0.012, -1)))
             raw_pla_s = round(min(pla_cap, bankroll * k_pla * (kelly_frac * 0.45) * dilution_damp), -1)
             rec_pla_stake = max(min_bet_unit, raw_pla_s) if k_pla > 0 else 0.0
@@ -3291,12 +3323,22 @@ class HkjcQuantEngine:
 
             real_qin_odds = _discount_exotic_closing_odds([h1, h2], qin_odds_map.get(pair_key), pool_mult=1.0)
             real_qpl_odds = _discount_exotic_closing_odds([h1, h2], qpl_odds_map.get(pair_key), pool_mult=0.85) if place_pays_three else None
-            p_qpl_b2 = qpl_prob_map.get(pair_key, 0.0) if place_pays_three else 0.0
+            p_qpl_raw = qpl_prob_map.get(pair_key, 0.0) if place_pays_three else 0.0
+            if real_qin_odds:
+                mkt_qin_imp = min(0.65, 0.825 / max(1.10, real_qin_odds))
+                p_qin_cal = 0.88 * p_qin_b2 + 0.12 * mkt_qin_imp
+            else:
+                p_qin_cal = p_qin_b2
+            if real_qpl_odds and place_pays_three:
+                mkt_qpl_imp = min(0.82, 0.825 / max(1.05, real_qpl_odds))
+                p_qpl_b2 = 0.86 * p_qpl_raw + 0.14 * mkt_qpl_imp
+            else:
+                p_qpl_b2 = p_qpl_raw
 
-            qin_ev = round((p_qin_b2 * real_qin_odds - 1.0) * 100.0, 1) if real_qin_odds else -99.0
+            qin_ev = round((p_qin_cal * real_qin_odds - 1.0) * 100.0, 1) if real_qin_odds else -99.0
             qpl_ev = round((p_qpl_b2 * real_qpl_odds - 1.0) * 100.0, 1) if real_qpl_odds else -99.0
 
-            qpl_ev_thresh = 2.0 if is_core_top2_pair else max(4.0, min_ev_exotic * 0.5)
+            qpl_ev_thresh = max(3.5, min_ev_exotic * 0.30) if is_core_top2_pair else max(7.0, min_ev_exotic * 0.60)
             if place_pays_three and real_qpl_odds and qpl_ev >= qpl_ev_thresh and p_qpl_b2 >= 0.16:
                 pool_type = "PLACE_QUINELLA"
                 pool_label = "位置Q (QPL)"
@@ -3304,10 +3346,10 @@ class HkjcQuantEngine:
                 chosen_h1 = min(0.85, p_qin_h1 * 2.55)
                 chosen_odds = real_qpl_odds
                 chosen_ev = qpl_ev
-            elif real_qin_odds and qin_ev >= max(12.0, min_ev_exotic) and p_qin_b2 >= 0.075:
+            elif real_qin_odds and qin_ev >= max(10.0, min_ev_exotic) and p_qin_cal >= 0.075:
                 pool_type = "QUINELLA"
                 pool_label = "連贏 (QIN)"
-                chosen_p = p_qin_b2
+                chosen_p = p_qin_cal
                 chosen_h1 = p_qin_h1
                 chosen_odds = real_qin_odds
                 chosen_ev = qin_ev
@@ -3334,7 +3376,7 @@ class HkjcQuantEngine:
                     }
                 )
 
-            # Evaluate Ordered Forecast (二重彩 FCT: 19.5% takeout — requires asymmetric banker-leg edge & EV >= 18%)
+            # Evaluate Ordered Forecast (二重彩 FCT: 19.5% takeout — strictly require real live FCT pool odds)
             for a_no, b_no, ra, rb in ((h1, h2, r1, r2), (h2, h1, r2, r1)):
                 if a_no not in top3_nos or b_no not in top3_nos:
                     continue
@@ -3343,39 +3385,41 @@ class HkjcQuantEngine:
                 p_fct_b2 = fct_prob_map.get(f_key, 0.0)
                 p_fct_rev = fct_prob_map.get(rev_key, 0.0)
                 raw_fct_live = fct_odds_map.get(f_key)
-                has_live_fct = bool(raw_fct_live and raw_fct_live > 1.0)
+                if not raw_fct_live or raw_fct_live <= 1.0:
+                    continue
                 real_fct_odds = _discount_exotic_closing_odds([a_no, b_no], raw_fct_live, pool_mult=1.10)
-                if not real_fct_odds and real_qin_odds and p_qin_b2 > 0:
-                    # Fallback estimate when FCT pool not yet open
-                    real_fct_odds = round((real_qin_odds * 0.975) * (p_qin_b2 / max(0.005, p_fct_b2)), 1)
-                if not real_fct_odds or p_fct_b2 < 0.048:
+                if not real_fct_odds:
+                    continue
+                mkt_fct_imp = min(0.55, 0.805 / max(1.10, real_fct_odds))
+                p_fct_cal = 0.62 * p_fct_b2 + 0.38 * mkt_fct_imp
+                if p_fct_cal < 0.050:
                     continue
                 # Require ordered asymmetry (A beats B more likely than B beats A, or B is a consistent Grinder)
                 if p_fct_b2 < p_fct_rev * 1.15 and rb["style_code"] != "GRINDER":
                     continue
-                fct_ev = round((p_fct_b2 * real_fct_odds - 1.0) * 100.0, 1)
-                if fct_ev >= max(18.0, min_ev_exotic * 1.35) and real_fct_odds <= 95.0:
+                fct_ev = round((p_fct_cal * real_fct_odds - 1.0) * 100.0, 1)
+                if fct_ev >= max(16.0, min_ev_exotic * 1.25) and real_fct_odds <= 65.0:
                     b_f = max(1.0, real_fct_odds - 1.0)
-                    k_f = max(0.0, (p_fct_b2 * (b_f + 1.0) - 1.0) / b_f)
-                    fct_cap = max(20.0, min(700.0, round(bankroll * 0.007, -1)))
-                    stake_fct = round(min(fct_cap, max(min_bet_unit, bankroll * k_f * (kelly_frac * 0.40))), -1)
+                    k_f = max(0.0, (p_fct_cal * (b_f + 1.0) - 1.0) / b_f)
+                    fct_cap = max(20.0, min(600.0, round(bankroll * 0.006, -1)))
+                    stake_fct = round(min(fct_cap, max(min_bet_unit, bankroll * k_f * (kelly_frac * 0.38))), -1)
                     fct_exotic_recs.append(
                         {
                             "pool_type": "FORECAST",
                             "pool_label": "二重彩 (FCT)",
                             "selection_key": f_key,
                             "selection_label": f"#{a_no} {ra['horse_name_ch']} 勝 → #{b_no} {rb['horse_name_ch']} 亞",
-                            "benter2_prob": round(p_fct_b2, 4),
-                            "harville1_prob": round(fct_h1_map.get(f_key, p_fct_b2 * 0.85), 4),
+                            "benter2_prob": round(p_fct_cal, 4),
+                            "harville1_prob": round(fct_h1_map.get(f_key, p_fct_cal * 0.85), 4),
                             "market_odds": real_fct_odds,
                             "ev_pct": fct_ev,
                             "rec_stake_hkd": stake_fct,
-                            "has_live_pool_odds": has_live_fct,
-                            "rationale": f"{'馬會實時' if has_live_fct else '模擬估算'}二重彩 {real_fct_odds}x · 強膽 #{a_no} 配穩腳 #{b_no} (有序命中率 {(p_fct_b2*100):.1f}%, EV +{fct_ev}%)",
+                            "has_live_pool_odds": True,
+                            "rationale": f"馬會實時二重彩 {real_fct_odds}x · 強膽 #{a_no} 配穩腳 #{b_no} (校準命中率 {(p_fct_cal*100):.1f}%, EV +{fct_ev}%)",
                         }
                     )
 
-        # Evaluate Trio (單T TRI: 22.0% takeout — anchored on Top-3/4/5 contenders, requires EV >= 24%)
+        # Evaluate Trio (單T TRI: 22.0% takeout — strictly require real live TRI pool odds + market-anchored shrinkage)
         if n >= 4:
             top_trios = sorted(tri_prob_map.items(), key=lambda x: x[1], reverse=True)[:25]
             for trio_key, p_tri_b2 in top_trios:
@@ -3384,36 +3428,38 @@ class HkjcQuantEngine:
                     continue
                 if sum(1 for h in t_nos if h in top3_nos) < 2:
                     continue
-                if p_tri_b2 < 0.048:
-                    continue
                 raw_tri_live = tri_odds_map.get(trio_key)
-                has_live_tri = bool(raw_tri_live and raw_tri_live > 1.0)
+                if not raw_tri_live or raw_tri_live <= 1.0:
+                    continue
                 real_tri_odds = _discount_exotic_closing_odds(t_nos, raw_tri_live, pool_mult=1.15)
                 if not real_tri_odds:
-                    raw_est_tri = round(min(300.0, max(3.5, 0.78 / max(0.005, tri_h1_map.get(trio_key, p_tri_b2 * 0.85)))), 1)
-                    real_tri_odds = _discount_exotic_closing_odds(t_nos, raw_est_tri, pool_mult=1.15) or raw_est_tri
-                tri_ev = round((p_tri_b2 * real_tri_odds - 1.0) * 100.0, 1)
-                if tri_ev >= max(24.0, min_ev_exotic * 1.8) and real_tri_odds <= 140.0:
+                    continue
+                mkt_tri_imp = min(0.50, 0.75 / max(1.20, real_tri_odds))
+                p_tri_cal = 0.56 * p_tri_b2 + 0.44 * mkt_tri_imp
+                if p_tri_cal < 0.055:
+                    continue
+                tri_ev = round((p_tri_cal * real_tri_odds - 1.0) * 100.0, 1)
+                if max(16.0, min_ev_exotic * 1.3) <= tri_ev <= 42.0 and real_tri_odds <= 55.0:
                     rt_objs = [runner_by_no[h] for h in t_nos if h in runner_by_no]
                     if len(rt_objs) != 3 or any(len(r.get("recent_positions") or []) < 2 for r in rt_objs):
                         continue
                     b_t = max(1.0, real_tri_odds - 1.0)
-                    k_t = max(0.0, (p_tri_b2 * (b_t + 1.0) - 1.0) / b_t)
-                    tri_cap = max(20.0, min(500.0, round(bankroll * 0.005, -1)))
-                    stake_tri = round(min(tri_cap, max(min_bet_unit, bankroll * k_t * (kelly_frac * 0.32))), -1)
+                    k_t = max(0.0, (p_tri_cal * (b_t + 1.0) - 1.0) / b_t)
+                    tri_cap = max(20.0, min(350.0, round(bankroll * 0.0035, -1)))
+                    stake_tri = round(min(tri_cap, max(min_bet_unit, bankroll * k_t * (kelly_frac * 0.25))), -1)
                     tri_exotic_recs.append(
                         {
                             "pool_type": "TRIO",
                             "pool_label": "單T (TRI)",
                             "selection_key": trio_key,
                             "selection_label": f"#{t_nos[0]} {rt_objs[0]['horse_name_ch']} × #{t_nos[1]} {rt_objs[1]['horse_name_ch']} × #{t_nos[2]} {rt_objs[2]['horse_name_ch']}",
-                            "benter2_prob": round(p_tri_b2, 4),
-                            "harville1_prob": round(tri_h1_map.get(trio_key, p_tri_b2 * 0.82), 4),
+                            "benter2_prob": round(p_tri_cal, 4),
+                            "harville1_prob": round(tri_h1_map.get(trio_key, p_tri_cal * 0.82), 4),
                             "market_odds": real_tri_odds,
                             "ev_pct": tri_ev,
                             "rec_stake_hkd": stake_tri,
-                            "has_live_pool_odds": has_live_tri,
-                            "rationale": f"{'馬會實時' if has_live_tri else '模擬估算'}單T {real_tri_odds}x · 主力膽拖三甲組合 (命中率 {(p_tri_b2*100):.1f}%, EV +{tri_ev}%)",
+                            "has_live_pool_odds": True,
+                            "rationale": f"馬會實時單T {real_tri_odds}x · 主力膽拖三甲組合 (校準命中率 {(p_tri_cal*100):.1f}%, EV +{tri_ev}%)",
                         }
                     )
 
@@ -3565,8 +3611,8 @@ class HkjcQuantEngine:
                     if (ex["pool_type"], ex["selection_key"]) not in existing_keys
                     and ex.get("has_live_pool_odds", False)
                     and (
-                        (ex["pool_type"] == "FORECAST" and ex["ev_pct"] >= 38.0 and ex["benter2_prob"] >= 0.070 and ex["market_odds"] <= 45.0)
-                        or (ex["pool_type"] == "TRIO" and ex["ev_pct"] >= 55.0 and ex["benter2_prob"] >= 0.095 and ex["market_odds"] <= 45.0)
+                        (ex["pool_type"] == "FORECAST" and 18.0 <= ex["ev_pct"] <= 48.0 and ex["benter2_prob"] >= 0.065 and ex["market_odds"] <= 40.0)
+                        or (ex["pool_type"] == "TRIO" and 20.0 <= ex["ev_pct"] <= 42.0 and ex["benter2_prob"] >= 0.085 and ex["market_odds"] <= 40.0)
                     )
                 ],
                 key=lambda x: (1 if x["pool_type"] == "TRIO" else 0, x["benter2_prob"]),
@@ -3577,10 +3623,10 @@ class HkjcQuantEngine:
             ex_cap_map = {
                 "QUINELLA": max(20.0, min(1000.0, round(bankroll * 0.01, -1))),
                 "PLACE_QUINELLA": max(20.0, min(1000.0, round(bankroll * 0.01, -1))),
-                "FORECAST": max(20.0, min(700.0, round(bankroll * 0.007, -1))),
-                "TRIO": max(20.0, min(500.0, round(bankroll * 0.005, -1))),
+                "FORECAST": max(20.0, min(600.0, round(bankroll * 0.006, -1))),
+                "TRIO": max(20.0, min(350.0, round(bankroll * 0.0035, -1))),
             }
-            ex_mult_map = {"QUINELLA": 0.55, "PLACE_QUINELLA": 0.55, "FORECAST": 0.40, "TRIO": 0.32}
+            ex_mult_map = {"QUINELLA": 0.55, "PLACE_QUINELLA": 0.55, "FORECAST": 0.35, "TRIO": 0.22}
             for top_ex in chosen_ex_list:
                 pt = top_ex["pool_type"]
                 pm = ex_mult_map.get(pt, 0.50)
@@ -4902,21 +4948,26 @@ class HkjcQuantEngine:
                 gbdt_pair_g += surp * (g_i - g_j)
                 attn_pair_g += surp * (a_i - a_j)
         norm_p = max(1.0, float(pairwise_samples))
-        old_gbdt_w = float(model_state.get("v3_gbdt_weight", 0.14))
-        old_attn_w = float(model_state.get("v3_attn_weight", 0.12))
-        g_upd = 0.92 * (old_gbdt_w + 0.015 * fluke_damp * max(-0.4, min(0.4, gbdt_pair_g / norm_p))) + 0.08 * 0.14
-        a_upd = 0.92 * (old_attn_w + 0.015 * fluke_damp * max(-0.4, min(0.4, attn_pair_g / norm_p))) + 0.08 * 0.12
+        old_gbdt_w = float(model_state.get("v3_gbdt_weight", 0.20))
+        old_attn_w = float(model_state.get("v3_attn_weight", 0.05))
+        g_upd = 0.92 * (old_gbdt_w + 0.015 * fluke_damp * max(-0.4, min(0.4, gbdt_pair_g / norm_p))) + 0.08 * 0.20
+        a_upd = 0.92 * (old_attn_w + 0.015 * fluke_damp * max(-0.4, min(0.4, attn_pair_g / norm_p))) + 0.08 * 0.05
+
+        old_tv = float(model_state.get("day_track_variant", 0.0))
+        clamped_rv = max(-2.2, min(2.2, float(race_variant_sec)))
+        new_tv = round(max(-1.5, min(1.5, (0.65 * old_tv + 0.35 * clamped_rv) if abs(clamped_rv) > 1e-4 else old_tv)), 4)
 
         model_state["version"] = new_version
         model_state["generation"] = new_gen
         model_state["races_learned"] = new_races_learned
         model_state["weights"] = new_weights
-        model_state["v3_gbdt_weight"] = round(min(0.22, max(0.08, g_upd)), 4)
-        model_state["v3_attn_weight"] = round(min(0.18, max(0.06, a_upd)), 4)
+        model_state["v3_gbdt_weight"] = round(min(0.24, max(0.06, g_upd)), 4)
+        model_state["v3_attn_weight"] = round(min(0.18, max(0.04, a_upd)), 4)
         model_state["theta_2"] = round(min(0.88, max(0.75, 0.90 * (float(model_state["theta_2"]) + theta2_delta) + 0.10 * 0.81)), 3)
         model_state["theta_3"] = round(min(0.78, max(0.66, 0.90 * (float(model_state["theta_3"]) + theta3_delta) + 0.10 * 0.71)), 3)
         model_state["day_draw_bias"] = new_draw_bias
         model_state["day_pace_bias"] = new_pace_bias
+        model_state["day_track_variant"] = new_tv
         model_state["intraday_jockey_form"] = jockey_form_map
         model_state["intraday_trainer_form"] = trainer_form_map
 

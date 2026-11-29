@@ -51,6 +51,10 @@ V3_FEATURE_NAMES: List[str] = [
     "going_wetness",         # 30: Official Going wetness index (-0.25 firm .. +1.0 heavy/soft)
     "bayes_wet_pref",        # 31: 5D Bayesian wet-track affinity δ_wet,i × max(0, going_wetness)
     "sire_alpha",            # 32: Empirical Bayes Sire aptitude for today's distance/going (esp. newcomers)
+    "gear_change",           # 33: First-time / changed gear indicator ('1'/'2' or newly equipped blinker/visor/PC)
+    "body_weight_delta_z",   # 34: Pre-race body weight delta vs prior run (lbs / 20.0, clipped [-2.25, +2.25])
+    "day_track_variant",     # 35: Intraday live Track Variant from earlier races today (- fast / + slow sec vs par)
+    "intraday_hot_hand",     # 36: Intraday Jockey/Trainer rolling residual momentum before this race
 ]
 
 NUM_V3_FEATURES = len(V3_FEATURE_NAMES)
@@ -539,8 +543,8 @@ class DynamicBayesianStateTracker:
 # 2. Permutation-Equivariant 2-Head Set Attention (Decoupled AdamW Backprop)
 # ---------------------------------------------------------------------------
 class SetCrossHorseAttention:
-    def __init__(self, weights_dict: Optional[Dict[str, Any]] = None) -> None:
-        self.d_in = 8
+    def __init__(self, weights_dict: Optional[Dict[str, Any]] = None, d_in: int = 10) -> None:
+        self.d_in = int(d_in)
         self.d_k = 4
         self.n_heads = 2
         if weights_dict:
@@ -552,17 +556,24 @@ class SetCrossHorseAttention:
         self.Wq = [np.zeros((self.d_in, self.d_k), dtype=np.float64) for _ in range(2)]
         self.Wk = [np.zeros((self.d_in, self.d_k), dtype=np.float64) for _ in range(2)]
         self.Wv = [np.zeros((self.d_in, self.d_k), dtype=np.float64) for _ in range(2)]
+        # Head 0: early speed + barrier draw + narrow track + first-400m split collision
         self.Wq[0][0, 0] = 1.1; self.Wq[0][1, 1] = 0.85; self.Wq[0][2, 2] = -0.55; self.Wq[0][3, 3] = 0.75
         self.Wk[0][0, 0] = 1.1; self.Wk[0][1, 1] = 0.80; self.Wk[0][2, 2] = -0.55; self.Wk[0][3, 3] = 0.70
         self.Wv[0][0, 0] = 0.9; self.Wv[0][1, 1] = 0.65; self.Wv[0][5, 2] = 0.55; self.Wv[0][6, 3] = -0.45
+        if self.d_in >= 10:
+            self.Wq[0][8, 0] = 0.55; self.Wk[0][8, 0] = 0.55; self.Wv[0][8, 0] = 0.45
+        # Head 1: class/ability matchup + closing pace + weight + going wetness interaction
         self.Wq[1][4, 0] = 0.95; self.Wq[1][5, 1] = 0.95; self.Wq[1][6, 2] = 0.85; self.Wq[1][7, 3] = 0.45
         self.Wk[1][4, 0] = 0.85; self.Wk[1][5, 1] = 1.00; self.Wk[1][0, 2] = -0.75; self.Wk[1][7, 3] = 0.40
         self.Wv[1][4, 0] = 0.75; self.Wv[1][5, 1] = 0.85; self.Wv[1][0, 2] = -0.65; self.Wv[1][6, 3] = 0.75
+        if self.d_in >= 10:
+            self.Wq[1][9, 3] = 0.35; self.Wk[1][9, 3] = 0.35; self.Wv[1][9, 3] = 0.30
         self.w_out = np.array([-0.16, -0.06, -0.08, 0.12, 0.10, -0.09, 0.08, 0.12], dtype=np.float64)
         self.scale = 0.25
 
     def export_dict(self) -> Dict[str, Any]:
         return {
+            "d_in": int(self.d_in),
             "Wq": [w.tolist() for w in self.Wq],
             "Wk": [w.tolist() for w in self.Wk],
             "Wv": [w.tolist() for w in self.Wv],
@@ -576,6 +587,10 @@ class SetCrossHorseAttention:
         self.Wv = [np.asarray(w, dtype=np.float64) for w in d["Wv"]]
         self.w_out = np.asarray(d["w_out"], dtype=np.float64)
         self.scale = float(d.get("scale", 0.25))
+        if self.Wq:
+            self.n_heads = len(self.Wq)
+            self.d_in = int(self.Wq[0].shape[0])
+            self.d_k = int(self.Wq[0].shape[1])
 
     def get_param_vector(self) -> np.ndarray:
         parts = []
@@ -600,11 +615,16 @@ class SetCrossHorseAttention:
         if n <= 1:
             z = np.zeros(n, dtype=np.float64)
             return z, z.copy(), {}
+        if tokens.shape[1] != self.d_in:
+            if tokens.shape[1] > self.d_in:
+                tokens = tokens[:, : self.d_in]
+            else:
+                tokens = np.pad(tokens, ((0, 0), (0, self.d_in - tokens.shape[1])), mode="constant")
 
         eye_mask = np.eye(n, dtype=np.float64) * (-1e9)
         inv_sqrt_dk = 1.0 / math.sqrt(self.d_k)
         qs, ks, vs, attns, ctxs = [], [], [], [], []
-        early_cong = np.zeros(n, dtype=np.float64)
+        speed_energies = []
 
         for h in range(self.n_heads):
             q = tokens @ self.Wq[h]
@@ -616,8 +636,17 @@ class SetCrossHorseAttention:
             attn = attn / np.maximum(1e-12, np.sum(attn, axis=1, keepdims=True))
             ctx = attn @ v
             qs.append(q); ks.append(k); vs.append(v); attns.append(attn); ctxs.append(ctx)
-            if h == 0:
-                early_cong = np.clip(attn @ tokens[:, 0], -2.5, 2.5)
+            sp_idx = [0, 8] if self.d_in >= 9 else [0]
+            e_h = float(np.sum(np.abs(self.Wq[h][sp_idx, :]))) + 0.05
+            speed_energies.append(e_h)
+
+        # Multi-head early congestion weighted by each head's learned coupling to early gate/first-400m speed
+        e_arr = np.asarray(speed_energies, dtype=np.float64)
+        e_weights = e_arr / max(1e-8, float(np.sum(e_arr)))
+        raw_cong = np.zeros(n, dtype=np.float64)
+        for h in range(self.n_heads):
+            raw_cong += float(e_weights[h]) * (attns[h] @ tokens[:, 0])
+        early_cong = np.clip(raw_cong, -2.5, 2.5)
 
         concat_ctx = np.concatenate(ctxs, axis=1)
         z = concat_ctx @ self.w_out
@@ -977,7 +1006,7 @@ class OnlineMicrostructureHead:
     updated immediately after every race settles so it learns without Train-Serving Skew.
     """
 
-    DEFAULT_WEIGHTS: Tuple[float, float, float] = (0.35, 0.25, 0.30)
+    DEFAULT_WEIGHTS: Tuple[float, float, float] = (0.24, 0.20, 0.22)
 
     def __init__(self, state_dict: Optional[Dict[str, Any]] = None) -> None:
         self.w = np.array(self.DEFAULT_WEIGHTS, dtype=np.float64)
@@ -995,24 +1024,26 @@ class OnlineMicrostructureHead:
     def load_dict(self, d: Dict[str, Any]) -> None:
         raw_w = d.get("w")
         if isinstance(raw_w, (list, tuple)) and len(raw_w) == 3:
-            self.w = np.clip(np.asarray(raw_w, dtype=np.float64), -0.25, 1.10)
+            self.w = np.clip(np.asarray(raw_w, dtype=np.float64), -0.25, 0.85)
         self.n_updates = int(d.get("n_updates", 0))
 
     def extract_matrix(self, X: np.ndarray) -> np.ndarray:
         if X.shape[0] == 0:
             return np.zeros((0, 3), dtype=np.float64)
         m = X[:, LIVE_MICRO_INDICES].astype(np.float64) - self.bias_center[None, :]
-        # Clip extreme cross-pool ratios so outlier exotic support doesn't explode logits
+        # Zero out cold-start non-informative dimensions cleanly & clip cross-pool outliers
         m[:, 0] = np.clip(m[:, 0], -0.40, 0.60)
         m[:, 1] = np.clip(m[:, 1], -0.60, 0.70)
-        m[:, 2] = np.clip(m[:, 2], -0.45, 0.90)
+        m[:, 2] = np.clip(m[:, 2], -0.40, 0.65)
         return m
 
     def predict_residual(self, X: np.ndarray) -> np.ndarray:
         if X.shape[0] == 0:
             return np.zeros(0, dtype=np.float64)
         Xm = self.extract_matrix(X)
-        raw = Xm @ self.w
+        # Attenuate prediction strength during cold-start before online updates accumulate
+        cold_scale = min(1.0, 0.55 + 0.045 * min(10, self.n_updates))
+        raw = (Xm @ self.w) * cold_scale
         return raw - float(np.mean(raw))
 
     def update_race(
@@ -1052,12 +1083,13 @@ def run_heteroscedastic_monte_carlo(
     n_sims: int = 20000,
     place_pays_three: bool = True,
     return_paths: bool = False,
+    place_temp_damp: float = 0.76,
 ) -> Dict[str, Any]:
     """
-    Dual-Factor Heteroscedastic Monte Carlo using Antithetic Variates:
-      Y_{m,i} = mu_lat[i] + lam_pace[i] * Z_pace[m] + lam_rail[i] * Z_rail[m] + noise[m,i]
-    Simulates BOTH pace-group correlation (leaders collapse / closers sweep) AND
-    draw-lane correlation (inner-rail vs outside-lane sweep clusters).
+    Dual-Factor Heteroscedastic Monte Carlo using Antithetic Variates + Lo-Bacon-Shone Placement Entropy:
+      Winner (1st):     argmax_i (mu_lat[i] + noise[m, i])
+      2nd / 3rd Place:  top-2 among remaining horses under (place_temp_damp * mu_lat[i] + noise[m, i])
+    Preserves Z_pace + Z_rail correlation on every path while curing Top-4 QPL/Place/Trio overconfidence!
     """
     n = len(horse_nos)
     if n < 2:
@@ -1115,16 +1147,27 @@ def run_heteroscedastic_monte_carlo(
         mu += 0.72 * (np.log(p_target) - np.log(sim_p1))
         mu -= float(np.mean(mu))
 
-    scores = mu[None, :] + noise
-    k_top = min(3, n)
-    top_k_part = np.argpartition(scores, -k_top, axis=1)[:, -k_top:]
-    top_k_scores = np.take_along_axis(scores, top_k_part, axis=1)
-    order_within = np.argsort(-top_k_scores, axis=1)
-    top_ordered = np.take_along_axis(top_k_part, order_within, axis=1)
+    scores_win = mu[None, :] + noise
+    c1 = np.argmax(scores_win, axis=1)
 
-    c1 = top_ordered[:, 0]
-    c2 = top_ordered[:, 1]
-    c3 = top_ordered[:, 2] if k_top >= 3 else None
+    p_damp = min(1.0, max(0.55, float(place_temp_damp)))
+    scores_rem = (p_damp * mu)[None, :] + noise
+    sim_idx = np.arange(eff_sims)
+    scores_rem[sim_idx, c1] = -1e9
+
+    k_rem = min(2, max(1, n - 1))
+    rem_part = np.argpartition(scores_rem, -k_rem, axis=1)[:, -k_rem:]
+    rem_scores = np.take_along_axis(scores_rem, rem_part, axis=1)
+    rem_order = np.argsort(-rem_scores, axis=1)
+    rem_ordered = np.take_along_axis(rem_part, rem_order, axis=1)
+
+    c2 = rem_ordered[:, 0]
+    c3 = rem_ordered[:, 1] if (k_rem >= 2 and n >= 3) else None
+    top_ordered = (
+        np.column_stack([c1, c2, c3])
+        if c3 is not None
+        else np.column_stack([c1, c2])
+    )
 
     first_counts = np.bincount(c1, minlength=n).astype(np.float64) / float(eff_sims)
     second_counts = np.bincount(c2, minlength=n).astype(np.float64) / float(eff_sims)
@@ -1136,7 +1179,7 @@ def run_heteroscedastic_monte_carlo(
 
     place_probs: Dict[int, float] = {}
     for idx, h_no in enumerate(horse_nos):
-        p_pl = float(first_counts[idx] + second_counts[idx] + (third_counts[idx] if (place_pays_three and k_top >= 3) else 0.0))
+        p_pl = float(first_counts[idx] + second_counts[idx] + (third_counts[idx] if (place_pays_three and c3 is not None) else 0.0))
         place_probs[h_no] = min(0.97, max(0.002, p_pl))
 
     fct_codes = c1 * n + c2
@@ -1303,14 +1346,31 @@ def optimize_portfolio_kelly(
         if s_f > total_cap_full and s_f > 0:
             f *= total_cap_full / s_f
 
-    stakes: List[float] = []
-    running_sum = 0.0
+    # Proportional portfolio scaling preserves exact optimal Kelly weights across all pools
+    # before rounding to 10-HKD bet units (fixes greedy sequential truncation bias).
+    raw_stakes: List[float] = []
     for k, cand in enumerate(candidates):
         raw_hkd = bankroll * float(f[k]) * eff_scale
         cap_hkd = float(cand.get("cap_hkd", max_race_budget))
-        s_hkd = min(cap_hkd, max(0.0, max_race_budget - running_sum), round(raw_hkd, -1))
-        if s_hkd < min_bet_unit:
-            s_hkd = 0.0
-        stakes.append(s_hkd)
-        running_sum += s_hkd
+        raw_stakes.append(min(cap_hkd, max(0.0, raw_hkd)))
+
+    total_raw = sum(raw_stakes)
+    if total_raw > max_race_budget > 0.0:
+        budget_scale = max_race_budget / total_raw
+        raw_stakes = [s * budget_scale for s in raw_stakes]
+
+    stakes = [
+        round(s, -1) if round(s, -1) >= min_bet_unit else 0.0
+        for s in raw_stakes
+    ]
+    # Trim residual rounding overflow (>= 10 HKD above max_race_budget) from largest tickets smoothly
+    overflow = sum(stakes) - max_race_budget
+    if overflow > 0.0:
+        for idx_o in sorted(range(len(stakes)), key=lambda i: stakes[i], reverse=True):
+            if overflow <= 0.0:
+                break
+            if stakes[idx_o] > min_bet_unit:
+                trim = min(stakes[idx_o] - min_bet_unit, math.ceil(overflow / 10.0) * 10.0)
+                stakes[idx_o] = round(stakes[idx_o] - trim, -1)
+                overflow -= trim
     return stakes
