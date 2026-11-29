@@ -111,6 +111,23 @@ def make_par_key(venue: str, surface: str, distance_m: int, race_class: str = ""
     return f"{venue}|{surf_tag}|{int(distance_m)}|{cls_tag}"
 
 
+def _surf_dist_bucket(surface: str, distance_m: int) -> Tuple[str, str]:
+    surf_tag = "AWT" if "全天候" in (surface or "") else "TURF"
+    d = int(distance_m or 1200)
+    dist_band = "SPRINT" if d <= 1200 else ("STAY" if d >= 1800 else "MILE")
+    return surf_tag, dist_band
+
+
+def _ctx_bucket_weight(entry_surf: str, entry_band: str, curr_surf: str, curr_band: str) -> float:
+    if not entry_surf or not entry_band:
+        return 0.65  # Legacy flat entry fallback
+    if entry_surf == curr_surf and entry_band == curr_band:
+        return 1.0
+    if entry_surf == curr_surf:
+        return 0.45
+    return 0.15
+
+
 def lookup_sectional_par(
     pars: Dict[str, Dict[str, float]],
     venue: str,
@@ -145,8 +162,8 @@ class DynamicBayesianStateTracker:
         self.horses: Dict[str, Dict[str, Any]] = {}
         self.tj_stats: Dict[str, Dict[str, float]] = {}
         self.sire_stats: Dict[str, Dict[str, float]] = {}
-        self.horse_sectionals: Dict[str, List[Dict[str, float]]] = {}
-        self.horse_speed_figs: Dict[str, List[float]] = {}
+        self.horse_sectionals: Dict[str, List[Dict[str, Any]]] = {}
+        self.horse_speed_figs: Dict[str, List[Any]] = {}
         self.sectional_pars: Dict[str, Dict[str, float]] = {}
         if prior_state:
             self.load_dict(prior_state)
@@ -157,7 +174,10 @@ class DynamicBayesianStateTracker:
         cloned.tj_stats = {k: dict(v) for k, v in self.tj_stats.items()}
         cloned.sire_stats = {k: dict(v) for k, v in self.sire_stats.items()}
         cloned.horse_sectionals = {k: [dict(x) for x in v] for k, v in self.horse_sectionals.items()}
-        cloned.horse_speed_figs = {k: list(v) for k, v in self.horse_speed_figs.items()}
+        cloned.horse_speed_figs = {
+            k: [(dict(x) if isinstance(x, dict) else float(x)) for x in v]
+            for k, v in self.horse_speed_figs.items()
+        }
         cloned.sectional_pars = {k: dict(v) for k, v in self.sectional_pars.items()}
         return cloned
 
@@ -179,7 +199,8 @@ class DynamicBayesianStateTracker:
             str(k): [dict(x) for x in v] for k, v in (data.get("horse_sectionals") or {}).items()
         }
         self.horse_speed_figs = {
-            str(k): [float(x) for x in v] for k, v in (data.get("horse_speed_figs") or {}).items()
+            str(k): [(dict(x) if isinstance(x, dict) else float(x)) for x in v]
+            for k, v in (data.get("horse_speed_figs") or {}).items()
         }
         self.sectional_pars = {
             str(k): dict(v) for k, v in (data.get("sectional_pars") or {}).items()
@@ -293,13 +314,17 @@ class DynamicBayesianStateTracker:
         else:
             sire_alpha = 0.0
 
-        # Strictly Zero-Centered Population-Calibrated Sectional Par Edges
+        # Strictly Zero-Centered Population-Calibrated Sectional Par Edges + Bucketed Surface×Distance Weighting
+        curr_surf, curr_band = _surf_dist_bucket(surface, distance_m)
         pop_bias = self.sectional_pars.get("_pop_bias") or {}
         l4_bias = float(pop_bias.get("l4_bias", 0.0))
         f4_bias = float(pop_bias.get("f4_bias", 0.0))
         sec_hist = self.horse_sectionals.get(horse_code) or []
         if sec_hist:
-            w_s = [0.75 ** i for i in range(len(sec_hist))]
+            w_s = [
+                (0.75 ** i) * _ctx_bucket_weight(str(s.get("s", "")), str(s.get("b", "")), curr_surf, curr_band)
+                for i, s in enumerate(sec_hist)
+            ]
             ws_sum = max(1e-6, sum(w_s))
             l400_edge = (sum(ws * float(s.get("par_diff", 0.0)) for ws, s in zip(w_s, sec_hist)) / ws_sum) - l4_bias
             f400_edge = (sum(ws * float(s.get("first400_diff", 0.0)) for ws, s in zip(w_s, sec_hist)) / ws_sum) - f4_bias
@@ -312,9 +337,20 @@ class DynamicBayesianStateTracker:
         sf_bias = float(pop_bias.get("sf_bias", 0.0))
         sf_hist = self.horse_speed_figs.get(horse_code) or []
         if sf_hist:
-            w_sf = [0.55, 0.30, 0.15][: len(sf_hist)]
-            wsf_sum = max(1e-6, sum(w_sf))
-            var_speed_fig = (sum(ws * float(v) for ws, v in zip(w_sf, sf_hist)) / wsf_sum) - sf_bias
+            base_rec = [0.55, 0.30, 0.15, 0.08, 0.05, 0.03][: len(sf_hist)]
+            sf_weights = []
+            sf_vals = []
+            for i, item_sf in enumerate(sf_hist):
+                if isinstance(item_sf, dict):
+                    val_sf = float(item_sf.get("v", 0.0))
+                    cw = _ctx_bucket_weight(str(item_sf.get("s", "")), str(item_sf.get("b", "")), curr_surf, curr_band)
+                else:
+                    val_sf = float(item_sf)
+                    cw = 0.65
+                sf_weights.append(base_rec[i] * cw)
+                sf_vals.append(val_sf)
+            wsf_sum = max(1e-6, sum(sf_weights))
+            var_speed_fig = (sum(ws * v for ws, v in zip(sf_weights, sf_vals)) / wsf_sum) - sf_bias
         else:
             var_speed_fig = 0.0
 
@@ -468,6 +504,7 @@ class DynamicBayesianStateTracker:
                 "sire": sire or prev.get("sire", ""),
             }
 
+            race_surf_tag, race_dist_band = _surf_dist_bucket(surface, dist_m)
             if par_diff is not None or f400_diff is not None or abs(g_loss) > 0.01:
                 hist = self.horse_sectionals.setdefault(h_code, [])
                 p_clip = max(-1.20, min(1.20, float(par_diff or 0.0)))
@@ -478,6 +515,8 @@ class DynamicBayesianStateTracker:
                         "par_diff": round(p_clip, 4),
                         "first400_diff": round(f_clip, 4),
                         "ground_loss": round(g_loss, 4),
+                        "s": race_surf_tag,
+                        "b": race_dist_band,
                     },
                 )
                 del hist[6:]
@@ -485,8 +524,15 @@ class DynamicBayesianStateTracker:
             sf_val = o.get("variant_speed_fig")
             if sf_val is not None:
                 sf_list = self.horse_speed_figs.setdefault(h_code, [])
-                sf_list.insert(0, round(max(-1.25, min(1.25, float(sf_val))), 4))
-                del sf_list[3:]
+                sf_list.insert(
+                    0,
+                    {
+                        "v": round(max(-1.25, min(1.25, float(sf_val))), 4),
+                        "s": race_surf_tag,
+                        "b": race_dist_band,
+                    },
+                )
+                del sf_list[6:]
 
 
 # ---------------------------------------------------------------------------
