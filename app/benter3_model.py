@@ -137,6 +137,12 @@ def _ctx_bucket_weight(entry_surf: str, entry_band: str, curr_surf: str, curr_ba
     return 0.15
 
 
+def scale_early_split_diff(early400_par: float, early_sec: float) -> float:
+    """Normalizes opening split delta (whether 200m ~13.5s, 400m ~24.0s, or 450m ~28.5s) onto a 400m-equivalent scale."""
+    par = max(12.0, float(early400_par))
+    return (par - float(early_sec)) * (24.0 / par)
+
+
 def lookup_sectional_par(
     pars: Dict[str, Dict[str, float]],
     venue: str,

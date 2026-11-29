@@ -23,6 +23,7 @@ from app.benter3_model import (
     make_par_key,
     optimize_portfolio_kelly,
     run_heteroscedastic_monte_carlo,
+    scale_early_split_diff,
 )
 from app.database import Database, utc_now_iso
 
@@ -385,7 +386,7 @@ DEFAULT_HKJC_CONFIG: Dict[str, Any] = {
 }
 
 DEFAULT_MODEL_STATE: Dict[str, Any] = {
-    "version": "3.6.0",
+    "version": "3.7.0",
     "generation": 0,
     "races_learned": 0,
     "offline_pretrained_races": 1101,          # 真實過去兩馬季 (2025/26-26/27) 112賽日 1,101場＋13,893筆單馬歷史評分預訓練
@@ -398,8 +399,8 @@ DEFAULT_MODEL_STATE: Dict[str, Any] = {
         "w_hetero_mc": 0.12,        # 異方差潛在表現分佈 + 萬次蒙地卡羅位置/連環彩模擬
         "w_microstructure": 0.12,   # T-15m臨場賠率流速 + 跨彩池聰明錢比值 + 官方落飛幅度
     },
-    "v3_gbdt_weight": 0.14,         # Stage-2 GBDT殘差融合權重 (隨實戰表現緩慢進化)
-    "v3_attn_weight": 0.05,         # Stage-2 SetCrossHorseAttention交互融合權重
+    "v3_gbdt_weight": 0.08,         # Stage-2 GBDT殘差融合權重 (與離線 Stage-2 錨點同步)
+    "v3_attn_weight": 0.04,         # Stage-2 SetCrossHorseAttention交互融合權重
     "theta_2": 0.81,                # Posterior MC 2nd-place entropy calibration
     "theta_3": 0.71,                # Posterior MC 3rd-place entropy calibration
     "day_draw_bias": 0.0,           # Fast Intraday Layer: 當日作用跑道彎道檔位偏差
@@ -621,15 +622,16 @@ class HkjcQuantEngine:
         self._last_gql_sync_mono: float = 0.0
         self._sync_lock = asyncio.Lock()
 
-        # Load Benter 3.6 pretrained Listwise GBDT, Set Attention & Dynamic Bayesian State-Space priors
+        # Load Benter 3.7 pretrained Listwise GBDT, Market-Residual GBDT, Set Attention & Dynamic Bayesian State-Space priors
         self._v3_artifact: Dict[str, Any] = {}
         self._v3_attn = SetCrossHorseAttention()
         self._v3_gbdt = PlackettLuceGBDT()
         self._v3_gbdt_base = PlackettLuceGBDT()
+        self._v3_res_gbdt = PlackettLuceGBDT()
         self._v3_gbdt_delta = PlackettLuceGBDT()
         self._v3_rolled_races_cnt: int = 0
         self._v3_micro_head = OnlineMicrostructureHead()
-        self._v3_stage2: Dict[str, float] = {"gamma_mkt": 0.995, "gamma_fund": 0.14, "gamma_attn": 0.05, "gamma_comp": 0.36, "inv_temp": 0.98}
+        self._v3_stage2: Dict[str, float] = {"gamma_mkt": 0.996, "gamma_fund": 0.04, "gamma_res": 0.10, "gamma_attn": 0.04, "gamma_comp": 0.45, "inv_temp": 1.0}
         self.bayes_tracker = DynamicBayesianStateTracker()
         self._load_v3_artifacts()
 
@@ -661,6 +663,8 @@ class HkjcQuantEngine:
             if art.get("gbdt"):
                 self._v3_gbdt.load_dict(art["gbdt"])
                 self._v3_gbdt_base.load_dict(art["gbdt"])
+            if art.get("residual_gbdt"):
+                self._v3_res_gbdt.load_dict(art["residual_gbdt"])
             if art.get("stage2_fusion"):
                 self._v3_stage2 = {k: float(v) for k, v in art["stage2_fusion"].items()}
             self._select_bayes_tracker_for_date("9999-12-31")
@@ -841,10 +845,26 @@ class HkjcQuantEngine:
                     it[0][:, 25] = cg
 
                 base_model = self._v3_gbdt_base if self._v3_gbdt_base.trees else self._v3_gbdt
+                res_model = getattr(self, "_v3_res_gbdt", None)
+                eff_gm = float(self._v3_stage2.get("gamma_mkt", 0.996))
+                eff_gf = float(self._v3_stage2.get("gamma_fund", 0.04))
+                eff_gr = float(self._v3_stage2.get("gamma_res", 0.10))
+                eff_ga = float(self._v3_stage2.get("gamma_attn", 0.04))
+
+                def _stage2_base_logits(it_tuple):
+                    X_i, mlp_i, _, _, _ = it_tuple
+                    g_r = base_model.predict_residual(X_i)
+                    g_c = g_r - float(np.mean(g_r)) if len(g_r) else g_r
+                    res_c = 0.0
+                    if res_model and res_model.trees:
+                        rr = res_model.predict_residual(X_i)
+                        res_c = rr - float(np.mean(rr)) if len(rr) else rr
+                    return eff_gm * mlp_i + eff_gf * g_c + eff_gr * res_c + eff_ga * X_i[:, 24]
+
                 train_tuples = [(it[0], it[1], it[2]) for it in tr_slice]
                 val_tuples = [(it[0], it[1], it[2]) for it in va_slice]
-                init_tr = [base_model.predict_residual(it[0]) for it in tr_slice]
-                init_va = [base_model.predict_residual(it[0]) for it in va_slice]
+                init_tr = [_stage2_base_logits(it) for it in tr_slice]
+                init_va = [_stage2_base_logits(it) for it in va_slice]
 
                 delta_gbdt = PlackettLuceGBDT()
                 info = delta_gbdt.fit(
@@ -853,7 +873,7 @@ class HkjcQuantEngine:
                     n_trees=20,
                     max_depth=2,
                     learning_rate=0.05,
-                    l2_reg=60.0,
+                    l2_reg=65.0,
                     min_child_hess=18.0,
                     beta_mkt=0.0,
                     init_train_scores=init_tr,
@@ -1151,8 +1171,8 @@ class HkjcQuantEngine:
                     ver_s = str(ms_existing.get("version", ""))
                     if ver_s.startswith("2.") or ver_s.startswith("3."):
                         gen_n = int(ms_existing.get("generation", 0))
-                        if ver_s < "3.6":
-                            ms_existing["version"] = f"3.6.{gen_n}"
+                        if ver_s < "3.7":
+                            ms_existing["version"] = f"3.7.{gen_n}"
                             ms_existing["v3_gbdt_weight"] = DEFAULT_MODEL_STATE["v3_gbdt_weight"]
                             ms_existing["v3_attn_weight"] = DEFAULT_MODEL_STATE["v3_attn_weight"]
                             for k_iso in (
@@ -1712,6 +1732,13 @@ class HkjcQuantEngine:
             tot = max(1e-8, sum(raw_p.values()))
             return {hk: v / tot for hk, v in raw_p.items()}
 
+        def _surviving_marg_shares(marg_map: Dict[str, float], active_keys: List[str]) -> Dict[str, float]:
+            sub = {hk: max(0.0, float(marg_map.get(hk) or 0.0)) for hk in active_keys}
+            tot = sum(sub.values())
+            if tot <= 1e-6:
+                return {}
+            return {hk: v / tot for hk, v in sub.items()}
+
         try:
             t_last = float(rows[-1]["ts_epoch"])
             t_first = float(rows[0]["ts_epoch"])
@@ -1726,6 +1753,7 @@ class HkjcQuantEngine:
             dt_all = max(1.0, (t_last - t_first) / 60.0)
             dt_late = max(0.5, (t_last - float(late_row["ts_epoch"])) / 60.0)
 
+            active_keys = [str(h) for h in current_odds]
             curr_str = {str(h): float(o) for h, o in current_odds.items()}
             sh_w_curr = _surviving_shares(curr_str, current_odds)
             sh_w_early = _surviving_shares(early_w, current_odds)
@@ -1733,6 +1761,10 @@ class HkjcQuantEngine:
 
             sh_p_curr = _surviving_shares(last_p, current_odds) if last_p else {}
             sh_p_mid = _surviving_shares(mid_p or early_p, current_odds) if (mid_p or early_p) else {}
+            sh_q_curr = _surviving_marg_shares(last_q, active_keys)
+            sh_q_ref = _surviving_marg_shares(mid_q or early_q, active_keys)
+            sh_qp_curr = _surviving_marg_shares(last_qp, active_keys)
+            sh_qp_ref = _surviving_marg_shares(mid_qp or early_qp, active_keys)
         except Exception:
             return {h: 0.0 for h in current_odds}
 
@@ -1744,16 +1776,15 @@ class HkjcQuantEngine:
             p_m_w = max(1e-5, sh_w_mid.get(hk, p_now_w))
             v_early = math.log(p_now_w / p_e_w) * min(1.3, 15.0 / dt_all) if curr_o > 1.0 else 0.0
             v_late = math.log(p_now_w / p_m_w) * min(1.8, 5.0 / dt_late) if curr_o > 1.0 else 0.0
-            # Multi-pool corroboration with surviving-field PLA shares
             p_mid_s = sh_p_mid.get(hk, 0.0)
             p_now_s = sh_p_curr.get(hk, 0.0)
             pla_bonus = 0.22 * math.log(p_now_s / p_mid_s) if (p_mid_s > 1e-4 and p_now_s > 1e-4) else 0.0
-            q_ref = float(mid_q.get(hk) or early_q.get(hk) or 0.0)
-            q_now = float(last_q.get(hk) or 0.0)
-            q_bonus = 0.08 * min(1.0, max(-0.5, (q_now - q_ref) / max(0.05, q_ref))) if q_ref > 0.01 else 0.0
-            qp_ref = float(mid_qp.get(hk) or early_qp.get(hk) or 0.0)
-            qp_now = float(last_qp.get(hk) or 0.0)
-            qp_bonus = 0.06 * min(1.0, max(-0.5, (qp_now - qp_ref) / max(0.05, qp_ref))) if qp_ref > 0.01 else 0.0
+            q_ref = sh_q_ref.get(hk, 0.0)
+            q_now = sh_q_curr.get(hk, 0.0)
+            q_bonus = 0.08 * min(1.0, max(-0.5, (q_now - q_ref) / max(0.005, q_ref))) if (q_ref > 1e-4 and q_now > 1e-4) else 0.0
+            qp_ref = sh_qp_ref.get(hk, 0.0)
+            qp_now = sh_qp_curr.get(hk, 0.0)
+            qp_bonus = 0.06 * min(1.0, max(-0.5, (qp_now - qp_ref) / max(0.005, qp_ref))) if (qp_ref > 1e-4 and qp_now > 1e-4) else 0.0
             comb_vel = 0.58 * v_late + 0.30 * v_early + max(-0.12, min(0.16, pla_bonus)) + q_bonus + qp_bonus
             vel_map[h_no] = round(max(-0.5, min(0.65, comb_vel)), 4)
         return vel_map
@@ -2844,10 +2875,16 @@ class HkjcQuantEngine:
         self._archive_prerace_features(race, X_v3, pub_probs)
 
         gbdt_res_raw = self._v3_gbdt.predict_residual(X_v3)
+        gbdt_res_centered = gbdt_res_raw - float(np.mean(gbdt_res_raw)) if len(gbdt_res_raw) else gbdt_res_raw
+        res_gbdt_centered = np.zeros(n, dtype=np.float64)
+        if getattr(self, "_v3_res_gbdt", None) and self._v3_res_gbdt.trees:
+            res_raw = self._v3_res_gbdt.predict_residual(X_v3)
+            res_gbdt_centered = res_raw - float(np.mean(res_raw)) if len(res_raw) else res_raw
+        delta_gbdt_centered = np.zeros(n, dtype=np.float64)
         if getattr(self, "_v3_gbdt_delta", None) and self._v3_gbdt_delta.trees:
             delta_scale = min(0.40, float(getattr(self, "_v3_rolled_races_cnt", 0)) / 250.0)
-            gbdt_res_raw = gbdt_res_raw + delta_scale * self._v3_gbdt_delta.predict_residual(X_v3)
-        gbdt_res_centered = gbdt_res_raw - float(np.mean(gbdt_res_raw)) if len(gbdt_res_raw) else gbdt_res_raw
+            d_raw = self._v3_gbdt_delta.predict_residual(X_v3)
+            delta_gbdt_centered = (d_raw - float(np.mean(d_raw))) * delta_scale if len(d_raw) else np.zeros(n, dtype=np.float64)
         micro_res_centered = self._v3_micro_head.predict_residual(X_v3)
         # Standalone Pure-Fundamental Stage-1 GBDT Probability for UI transparency
         max_gb = float(np.max(gbdt_res_centered)) if len(gbdt_res_centered) else 0.0
@@ -3080,23 +3117,27 @@ class HkjcQuantEngine:
                 flb_adj = 0.04
             else:
                 flb_adj = 0.0
-            eff_gamma_mkt = min(0.998, max(0.95, float(self._v3_stage2.get("gamma_mkt", 0.995))))
-            inv_temp = min(1.02, max(0.90, float(self._v3_stage2.get("inv_temp", 0.97))))
-            base_gf = float(self._v3_stage2.get("gamma_fund", 0.20))
-            base_ga = float(self._v3_stage2.get("gamma_attn", 0.05))
-            gbdt_meta_w = max(0.06, min(0.35, base_gf + (float(model_state.get("v3_gbdt_weight", 0.20)) - 0.20) * 0.30))
-            attn_meta_w = max(0.03, min(0.20, base_ga + (float(model_state.get("v3_attn_weight", 0.05)) - 0.05) * 0.30))
+            eff_gamma_mkt = min(0.999, max(0.95, float(self._v3_stage2.get("gamma_mkt", 0.996))))
+            inv_temp = min(1.02, max(0.90, float(self._v3_stage2.get("inv_temp", 1.0))))
+            base_gf = float(self._v3_stage2.get("gamma_fund", 0.04))
+            base_gr = float(self._v3_stage2.get("gamma_res", 0.10))
+            base_ga = float(self._v3_stage2.get("gamma_attn", 0.04))
+            base_gbdt_anchor = float(DEFAULT_MODEL_STATE["v3_gbdt_weight"])
+            base_attn_anchor = float(DEFAULT_MODEL_STATE["v3_attn_weight"])
+            gbdt_meta_w = max(0.02, min(0.32, base_gf + (float(model_state.get("v3_gbdt_weight", base_gbdt_anchor)) - base_gbdt_anchor) * 0.30))
+            attn_meta_w = max(0.02, min(0.20, base_ga + (float(model_state.get("v3_attn_weight", base_attn_anchor)) - base_attn_anchor) * 0.30))
             gbdt_term = float(gbdt_res_centered[idx]) * gbdt_meta_w if len(gbdt_res_centered) > idx else 0.0
+            res_term = (float(res_gbdt_centered[idx]) * base_gr if len(res_gbdt_centered) > idx else 0.0) + (float(delta_gbdt_centered[idx]) if len(delta_gbdt_centered) > idx else 0.0)
             attn_term = float(set_attn_arr[idx]) * attn_meta_w if len(set_attn_arr) > idx else 0.0
             micro_term = float(micro_res_centered[idx]) if len(micro_res_centered) > idx else 0.0
-            stage2_raw_rows.append((eff_pub_log, fundamental_composite, gbdt_term, attn_term, micro_term, flb_adj))
+            stage2_raw_rows.append((eff_pub_log, fundamental_composite, gbdt_term + res_term, attn_term, micro_term, flb_adj))
 
-        # Deterministic orthogonal residualization removes GBDT/Attention overlap without 12-runner OLS variance
+        # Deterministic orthogonal residualization removes GBDT/Attention overlap cleanly
         comp_raw_arr = np.array([row[1] for row in stage2_raw_rows], dtype=np.float64)
         comp_c = comp_raw_arr - float(np.mean(comp_raw_arr)) if len(comp_raw_arr) else comp_raw_arr
         g_col = np.asarray(gbdt_res_centered[:n], dtype=np.float64) if len(gbdt_res_centered) >= n else np.zeros(n, dtype=np.float64)
         a_col = np.asarray(set_attn_arr[:n], dtype=np.float64) if len(set_attn_arr) >= n else np.zeros(n, dtype=np.float64)
-        comp_ortho = np.clip(comp_c - 0.42 * g_col - 0.15 * a_col, -1.25, 1.25)
+        comp_ortho = np.clip(comp_c - 0.75 * g_col - 0.08 * a_col, -1.25, 1.25)
 
         gamma_comp = min(0.60, max(0.18, float(self._v3_stage2.get("gamma_comp", 0.36))))
         b2_logits: List[float] = [
@@ -4880,7 +4921,7 @@ class HkjcQuantEngine:
 
         new_gen = int(model_state.get("generation", 0)) + 1
         new_races_learned = int(model_state.get("races_learned", 0)) + 1
-        new_version = f"3.6.{new_gen}"
+        new_version = f"3.7.{new_gen}"
 
         # Update Dynamic 4D Bayesian State-Space Tracker, Track×Dist×Class Par Sectionals & Archive Outcomes
         lr_cache = race.get("_lr_cache") or {}
@@ -4938,7 +4979,7 @@ class HkjcQuantEngine:
             splits_o = sec_r.get("splits") or []
             f4 = float(splits_o[0]) if splits_o and 10.0 <= float(splits_o[0]) <= 30.0 else None
             par_diff = (adj_l4_par - float(l4)) if (l4 and 17.0 <= float(l4) <= 29.5) else None
-            f400_diff = (e4_par - f4) if (f4 is not None) else None
+            f400_diff = scale_early_split_diff(e4_par, f4) if (f4 is not None) else None
             in_nums = [int(x) for x in re.findall(r"\d+", item.get("in_running") or "")]
             g_loss = min(0.35, max(0.0, (in_nums[0] - item["pos"]) * 0.05)) if (in_nums and (par_diff or 0.0) > 0.12) else 0.0
             inc_str = ""
@@ -5041,10 +5082,12 @@ class HkjcQuantEngine:
                 gbdt_pair_g += surp * (g_i - g_j)
                 attn_pair_g += surp * (a_i - a_j)
         norm_p = max(1.0, float(pairwise_samples))
-        old_gbdt_w = float(model_state.get("v3_gbdt_weight", 0.20))
-        old_attn_w = float(model_state.get("v3_attn_weight", 0.05))
-        g_upd = 0.92 * (old_gbdt_w + 0.015 * fluke_damp * max(-0.4, min(0.4, gbdt_pair_g / norm_p))) + 0.08 * 0.20
-        a_upd = 0.92 * (old_attn_w + 0.015 * fluke_damp * max(-0.4, min(0.4, attn_pair_g / norm_p))) + 0.08 * 0.05
+        base_gw_anchor = float(DEFAULT_MODEL_STATE["v3_gbdt_weight"])
+        base_aw_anchor = float(DEFAULT_MODEL_STATE["v3_attn_weight"])
+        old_gbdt_w = float(model_state.get("v3_gbdt_weight", base_gw_anchor))
+        old_attn_w = float(model_state.get("v3_attn_weight", base_aw_anchor))
+        g_upd = 0.92 * (old_gbdt_w + 0.015 * fluke_damp * max(-0.4, min(0.4, gbdt_pair_g / norm_p))) + 0.08 * base_gw_anchor
+        a_upd = 0.92 * (old_attn_w + 0.015 * fluke_damp * max(-0.4, min(0.4, attn_pair_g / norm_p))) + 0.08 * base_aw_anchor
 
         old_tv = float(model_state.get(f"day_track_variant_{surf_tag}", model_state.get("day_track_variant", 0.0)))
         clamped_rv = max(-2.2, min(2.2, float(race_variant_sec)))
@@ -5054,8 +5097,8 @@ class HkjcQuantEngine:
         model_state["generation"] = new_gen
         model_state["races_learned"] = new_races_learned
         model_state["weights"] = new_weights
-        model_state["v3_gbdt_weight"] = round(min(0.24, max(0.06, g_upd)), 4)
-        model_state["v3_attn_weight"] = round(min(0.18, max(0.04, a_upd)), 4)
+        model_state["v3_gbdt_weight"] = round(min(0.24, max(0.03, g_upd)), 4)
+        model_state["v3_attn_weight"] = round(min(0.18, max(0.03, a_upd)), 4)
         model_state["theta_2"] = round(min(0.88, max(0.75, 0.90 * (float(model_state["theta_2"]) + theta2_delta) + 0.10 * 0.81)), 3)
         model_state["theta_3"] = round(min(0.78, max(0.66, 0.90 * (float(model_state["theta_3"]) + theta3_delta) + 0.10 * 0.71)), 3)
         model_state["day_draw_bias"] = new_draw_bias
@@ -5178,6 +5221,10 @@ class HkjcQuantEngine:
             conn.execute("DELETE FROM hkjc_triple_trio_predictions")
             if reset_model_weights:
                 conn.execute("DELETE FROM hkjc_model_evolutions")
+                conn.execute("DELETE FROM settings WHERE key IN ('hkjc_v3_rolled_gbdt', 'hkjc_v3_micro_head')")
+                conn.execute("DELETE FROM hkjc_horse_bayesian_state")
+                conn.execute("DELETE FROM hkjc_tj_synergy")
+                conn.execute("DELETE FROM hkjc_sire_synergy")
                 init_state = {**DEFAULT_MODEL_STATE, "updated_at": utc_now_iso()}
                 conn.execute(
                     "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
@@ -5185,6 +5232,10 @@ class HkjcQuantEngine:
                 )
 
         if reset_model_weights:
+            self._v3_gbdt_delta = PlackettLuceGBDT()
+            self._v3_rolled_races_cnt = 0
+            self._v3_micro_head = OnlineMicrostructureHead()
+            self._load_v3_artifacts()
             self._select_bayes_tracker_for_date(str(self.meeting_info.get("date") or ""))
 
         for r in self.races:
