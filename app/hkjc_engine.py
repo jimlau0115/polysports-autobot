@@ -16,6 +16,7 @@ from app.benter3_model import (
     DynamicBayesianStateTracker,
     PlackettLuceGBDT,
     SetCrossHorseAttention,
+    lookup_sectional_par,
     run_heteroscedastic_monte_carlo,
 )
 from app.database import Database, utc_now_iso
@@ -379,10 +380,10 @@ DEFAULT_HKJC_CONFIG: Dict[str, Any] = {
 }
 
 DEFAULT_MODEL_STATE: Dict[str, Any] = {
-    "version": "3.0.0",
+    "version": "3.1.0",
     "generation": 0,
     "races_learned": 0,
-    "offline_pretrained_races": 1101,          # 真實過去兩馬季 (2025/26-26/27) 112賽日 1,101場 離線預訓練
+    "offline_pretrained_races": 1101,          # 真實過去兩馬季 (2025/26-26/27) 112賽日 1,101場＋13,893筆單馬歷史評分預訓練
     "offline_pretrained_pairs": 312400,        # 離線預訓練 Plackett-Luce Listwise 成對比較樣本數
     "weights": {
         "w_fundamental": 0.25,      # GBDT基本面 + 最佳時間速指 + 檔位×路程非線性效用 + 動態貝葉斯μ
@@ -657,8 +658,169 @@ class HkjcQuantEngine:
             return
         if meeting_date and meeting_date <= "2026-11-29" and self._v3_artifact.get("bayesian_tracker_pre_1125"):
             self.bayes_tracker.load_dict(self._v3_artifact["bayesian_tracker_pre_1125"])
-        elif self._v3_artifact.get("bayesian_tracker_live"):
-            self.bayes_tracker.load_dict(self._v3_artifact["bayesian_tracker_live"])
+        else:
+            if self._v3_artifact.get("bayesian_tracker_live"):
+                self.bayes_tracker.load_dict(self._v3_artifact["bayesian_tracker_live"])
+            # Overlay any live SQLite persisted post-2026-11-29 state (survives cloud restarts!)
+            self._overlay_bayes_state_from_db(min_date="2026-11-30")
+
+    def _overlay_bayes_state_from_db(self, min_date: str = "") -> None:
+        """Loads persisted 4D Bayesian horse state, TJ synergy & archived retraining overrides from SQLite."""
+        try:
+            with self.db._connect() as conn:
+                h_rows = conn.execute("SELECT * FROM hkjc_horse_bayesian_state").fetchall()
+                for row in h_rows:
+                    if min_date and str(row["last_race_date"] or "") < min_date:
+                        continue
+                    self.bayes_tracker.horses[row["horse_code"]] = json.loads(row["state_json"])
+                    if row["sectionals_json"]:
+                        self.bayes_tracker.horse_sectionals[row["horse_code"]] = json.loads(row["sectionals_json"])
+                t_rows = conn.execute("SELECT * FROM hkjc_tj_synergy").fetchall()
+                for row in t_rows:
+                    if min_date and str(row["updated_at"] or "") < min_date:
+                        continue
+                    self.bayes_tracker.tj_stats[row["tj_key"]] = json.loads(row["stats_json"])
+                # Check if a rolling auto-retrained GBDT model exists in SQLite
+                r_gbdt = conn.execute("SELECT value FROM settings WHERE key = 'hkjc_v3_rolled_gbdt'").fetchone()
+                if r_gbdt:
+                    payload = json.loads(r_gbdt["value"])
+                    if payload.get("gbdt") and len(payload["gbdt"].get("trees") or []) >= 15:
+                        self._v3_gbdt.load_dict(payload["gbdt"])
+        except Exception:
+            pass
+
+    def _archive_prerace_features(self, race: Dict[str, Any], features_mat: np.ndarray, pub_probs: List[float]) -> None:
+        """Archives pre-race 30-dim live features (Trials, TrackWork, Multi-Pool Odds, Sectionals) for rolling GBDT retraining."""
+        m_date = str(self.meeting_info.get("date") or "")
+        race_id = str(race.get("race_id") or "")
+        if not race_id or not m_date or race.get("status") == "SETTLED":
+            return
+        if not race.get("has_live_odds"):
+            return
+        # Only lock snapshot once within T-15m or update until settled
+        mins_post = race.get("minutes_to_post")
+        if mins_post is not None and mins_post > 20.0:
+            return
+        runners = race.get("runners") or []
+        now = utc_now_iso()
+        try:
+            with self.db._connect() as conn:
+                for idx, r in enumerate(runners):
+                    feat_row = [round(float(x), 5) for x in features_mat[idx].tolist()]
+                    mlp = math.log(max(1e-5, float(pub_probs[idx])))
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO hkjc_prerace_feature_archive (
+                            race_id, meeting_date, race_no, horse_no, horse_code,
+                            features_json, mkt_log_prob, win_odds_t5, outcome_pos, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                        """,
+                        (
+                            race_id,
+                            m_date,
+                            int(race["race_no"]),
+                            int(r["horse_no"]),
+                            str(r.get("horse_code") or ""),
+                            json.dumps(feat_row),
+                            mlp,
+                            float(r.get("market_win_odds") or 10.0),
+                            now,
+                        ),
+                    )
+        except Exception:
+            pass
+
+    def maybe_rolling_retrain_v3(self) -> bool:
+        """
+        Periodically incrementally retrains PlackettLuceGBDT once >= 5 new meetings (>= 45 races)
+        with complete pre-race live features + official outcomes are archived in hkjc_prerace_feature_archive.
+        """
+        try:
+            with self.db._connect() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT race_id, meeting_date, features_json, mkt_log_prob, outcome_pos
+                    FROM hkjc_prerace_feature_archive
+                    WHERE outcome_pos IS NOT NULL AND outcome_pos > 0
+                    ORDER BY meeting_date ASC, race_no ASC, outcome_pos ASC
+                    """
+                ).fetchall()
+                if not rows:
+                    return False
+                by_race: Dict[str, List[Any]] = {}
+                dates = set()
+                for rw in rows:
+                    by_race.setdefault(rw["race_id"], []).append(rw)
+                    dates.add(rw["meeting_date"])
+                last_meta_row = conn.execute("SELECT value FROM settings WHERE key = 'hkjc_v3_rolled_gbdt'").fetchone()
+                last_cnt = int(json.loads(last_meta_row["value"]).get("archived_races_cnt", 0)) if last_meta_row else 0
+                if len(dates) < 5 or len(by_race) < max(45, last_cnt + 45):
+                    return False
+
+                train_tuples = []
+                for rid, r_rows in list(by_race.items())[-450:]:
+                    if len(r_rows) < 5:
+                        continue
+                    X_r = np.array([json.loads(x["features_json"]) for x in r_rows], dtype=np.float64)
+                    mlp_r = np.array([float(x["mkt_log_prob"]) for x in r_rows], dtype=np.float64)
+                    ord_idx = np.argsort([int(x["outcome_pos"]) for x in r_rows], kind="mergesort")
+                    train_tuples.append((X_r, mlp_r, ord_idx))
+                if len(train_tuples) < 40:
+                    return False
+                new_gbdt = PlackettLuceGBDT()
+                info = new_gbdt.fit(
+                    train_tuples,
+                    n_trees=45,
+                    max_depth=3,
+                    learning_rate=0.06,
+                    l2_reg=30.0,
+                    min_child_hess=12.0,
+                    beta_mkt=0.0,
+                )
+                self._v3_gbdt = new_gbdt
+                conn.execute(
+                    "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
+                    (
+                        "hkjc_v3_rolled_gbdt",
+                        json.dumps({"archived_races_cnt": len(by_race), "fit": info, "gbdt": new_gbdt.export_dict()}),
+                        utc_now_iso(),
+                    ),
+                )
+                return True
+        except Exception:
+            return False
+
+    def _persist_bayes_state_to_db(self, updated_horse_codes: List[str], updated_tj_keys: List[str], race_date: str) -> None:
+        """Persists post-race 4D Bayesian state & Empirical Bayes TJ stats to SQLite."""
+        now = utc_now_iso()
+        try:
+            with self.db._connect() as conn:
+                for hc in updated_horse_codes:
+                    if not hc or hc not in self.bayes_tracker.horses:
+                        continue
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO hkjc_horse_bayesian_state (
+                            horse_code, state_json, sectionals_json, last_race_date, updated_at
+                        ) VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (
+                            hc,
+                            json.dumps(self.bayes_tracker.horses[hc], ensure_ascii=False),
+                            json.dumps(self.bayes_tracker.horse_sectionals.get(hc) or [], ensure_ascii=False),
+                            race_date,
+                            now,
+                        ),
+                    )
+                for tj in updated_tj_keys:
+                    if not tj or tj not in self.bayes_tracker.tj_stats:
+                        continue
+                    conn.execute(
+                        "INSERT OR REPLACE INTO hkjc_tj_synergy (tj_key, stats_json, updated_at) VALUES (?, ?, ?)",
+                        (tj, json.dumps(self.bayes_tracker.tj_stats[tj], ensure_ascii=False), now),
+                    )
+        except Exception:
+            pass
 
     def _init_hkjc_tables(self) -> None:
         with self.db._connect() as conn:
@@ -778,6 +940,36 @@ class HkjcQuantEngine:
                     snapshot_json TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_hkjc_odds_snap_race ON hkjc_odds_snapshots(race_id, ts_epoch);
+
+                CREATE TABLE IF NOT EXISTS hkjc_horse_bayesian_state (
+                    horse_code TEXT PRIMARY KEY,
+                    state_json TEXT NOT NULL,
+                    sectionals_json TEXT DEFAULT '[]',
+                    last_race_date TEXT DEFAULT '',
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS hkjc_tj_synergy (
+                    tj_key TEXT PRIMARY KEY,
+                    stats_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS hkjc_prerace_feature_archive (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    race_id TEXT NOT NULL,
+                    meeting_date TEXT NOT NULL,
+                    race_no INTEGER NOT NULL,
+                    horse_no INTEGER NOT NULL,
+                    horse_code TEXT DEFAULT '',
+                    features_json TEXT NOT NULL,
+                    mkt_log_prob REAL NOT NULL,
+                    win_odds_t5 REAL DEFAULT 0.0,
+                    outcome_pos INTEGER DEFAULT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(race_id, horse_no)
+                );
+                CREATE INDEX IF NOT EXISTS idx_hkjc_archive_date ON hkjc_prerace_feature_archive(meeting_date, race_no);
                 """
             )
             # Pre-seed hkjc_live_cache and hkjc_horse_incidents from bundled snapshot on fresh cloud volume
@@ -844,9 +1036,10 @@ class HkjcQuantEngine:
             else:
                 try:
                     ms_existing = json.loads(row_m["value"])
-                    if str(ms_existing.get("version", "")).startswith("2."):
+                    ver_s = str(ms_existing.get("version", ""))
+                    if ver_s.startswith("2.") or ver_s.startswith("3."):
                         gen_n = int(ms_existing.get("generation", 0))
-                        ms_existing["version"] = f"3.{gen_n}.0"
+                        ms_existing["version"] = f"3.{gen_n}.1"
                         ms_existing["offline_pretrained_races"] = DEFAULT_MODEL_STATE["offline_pretrained_races"]
                         ms_existing["updated_at"] = utc_now_iso()
                         conn.execute(
@@ -1259,7 +1452,10 @@ class HkjcQuantEngine:
         gql_races: List[Dict[str, Any]],
         pools_by_race: Dict[int, Dict[str, Any]],
     ) -> None:
-        """Records intraday T-60m -> gate WIN/PLA/QIN pool odds trajectories into hkjc_odds_snapshots."""
+        """
+        Records multi-pool (WIN, PLA, QIN, QPL) intraday T-60m -> gate snapshots
+        into hkjc_odds_snapshots to separate Late Steam from early public movement.
+        """
         now_ep = time.time()
         with self.db._connect() as conn:
             for gr in gql_races:
@@ -1275,22 +1471,57 @@ class HkjcQuantEngine:
                 w_nodes = r_pools.get("WIN", {}).get("oddsNodes") or []
                 if not w_nodes:
                     continue
-                snap: Dict[str, float] = {}
+                win_s: Dict[str, float] = {}
                 for wn in w_nodes:
                     c = str(wn.get("combString", ""))
                     if c.isdigit():
                         try:
                             ov = float(wn.get("oddsValue") or 0.0)
                             if ov > 1.0:
-                                snap[c] = ov
+                                win_s[c] = ov
                         except Exception:
                             pass
-                if snap:
+                pla_s: Dict[str, float] = {}
+                for pn in r_pools.get("PLA", {}).get("oddsNodes") or []:
+                    c = str(pn.get("combString", ""))
+                    if c.isdigit():
+                        try:
+                            ov = float(pn.get("oddsValue") or 0.0)
+                            if ov > 1.0:
+                                pla_s[c] = ov
+                        except Exception:
+                            pass
+                qin_s: Dict[str, float] = {}
+                for qn in r_pools.get("QIN", {}).get("oddsNodes") or []:
+                    parts = [p for p in str(qn.get("combString", "")).split(",") if p.isdigit()]
+                    if len(parts) == 2:
+                        try:
+                            ov = float(qn.get("oddsValue") or 0.0)
+                            if ov > 1.0:
+                                imp = 0.825 / ov
+                                qin_s[parts[0]] = round(qin_s.get(parts[0], 0.0) + imp, 4)
+                                qin_s[parts[1]] = round(qin_s.get(parts[1], 0.0) + imp, 4)
+                        except Exception:
+                            pass
+                qpl_s: Dict[str, float] = {}
+                for qpn in r_pools.get("QPL", {}).get("oddsNodes") or []:
+                    parts = [p for p in str(qpn.get("combString", "")).split(",") if p.isdigit()]
+                    if len(parts) == 2:
+                        try:
+                            ov = float(qpn.get("oddsValue") or 0.0)
+                            if ov > 1.0:
+                                imp = 0.825 / ov
+                                qpl_s[parts[0]] = round(qpl_s.get(parts[0], 0.0) + imp, 4)
+                                qpl_s[parts[1]] = round(qpl_s.get(parts[1], 0.0) + imp, 4)
+                        except Exception:
+                            pass
+
+                if win_s:
+                    payload = {"win": win_s, "pla": pla_s, "qin": qin_s, "qpl": qpl_s}
                     conn.execute(
                         "INSERT INTO hkjc_odds_snapshots (race_id, ts_epoch, mins_to_post, snapshot_json) VALUES (?, ?, ?, ?)",
-                        (race_id, now_ep, mins_post, json.dumps(snap)),
+                        (race_id, now_ep, mins_post, json.dumps(payload)),
                     )
-                    # Prune to latest 60 snapshots per race to keep SQLite compact
                     conn.execute(
                         """
                         DELETE FROM hkjc_odds_snapshots
@@ -1302,30 +1533,56 @@ class HkjcQuantEngine:
                     )
 
     def _get_odds_velocity_map(self, race_id: str, current_odds: Dict[int, float]) -> Dict[int, float]:
-        """Computes positive log-odds steam velocity from T-30m / earliest snapshot -> now."""
+        """
+        Computes Late-Steam-weighted multi-pool odds velocity (separating T-5m late money
+        from early drift across WIN, PLA, QIN & QPL pools).
+        """
         if not current_odds:
             return {}
         with self.db._connect() as conn:
             rows = conn.execute(
-                "SELECT ts_epoch, snapshot_json FROM hkjc_odds_snapshots WHERE race_id = ? ORDER BY ts_epoch ASC LIMIT 60",
+                "SELECT ts_epoch, mins_to_post, snapshot_json FROM hkjc_odds_snapshots WHERE race_id = ? ORDER BY ts_epoch ASC LIMIT 60",
                 (race_id,),
             ).fetchall()
         if len(rows) < 2:
             return {h: 0.0 for h in current_odds}
+
+        def _extract_win_pla_qin(row_obj) -> Tuple[Dict[str, float], Dict[str, float], Dict[str, float]]:
+            raw = json.loads(row_obj["snapshot_json"])
+            if "win" in raw:
+                return raw.get("win") or {}, raw.get("pla") or {}, raw.get("qin") or {}
+            return raw, {}, {}
+
         try:
-            earliest_snap = json.loads(rows[0]["snapshot_json"])
-            dt_mins = max(1.0, (float(rows[-1]["ts_epoch"]) - float(rows[0]["ts_epoch"])) / 60.0)
+            t_last = float(rows[-1]["ts_epoch"])
+            t_first = float(rows[0]["ts_epoch"])
+            early_w, early_p, early_q = _extract_win_pla_qin(rows[0])
+            last_w, last_p, last_q = _extract_win_pla_qin(rows[-1])
+            # Find snapshot ~5 minutes before latest to isolate Late Steam!
+            late_row = rows[0]
+            for rw in rows[:-1]:
+                if (t_last - float(rw["ts_epoch"])) <= 360.0:
+                    late_row = rw
+                    break
+            mid_w, mid_p, mid_q = _extract_win_pla_qin(late_row)
+            dt_all = max(1.0, (t_last - t_first) / 60.0)
+            dt_late = max(0.5, (t_last - float(late_row["ts_epoch"])) / 60.0)
         except Exception:
             return {h: 0.0 for h in current_odds}
+
         vel_map: Dict[int, float] = {}
         for h_no, curr_o in current_odds.items():
-            prev_o = float(earliest_snap.get(str(h_no)) or curr_o)
-            if prev_o > 1.0 and curr_o > 1.0:
-                # Positive when odds shortened (money steaming in)
-                raw_vel = math.log(prev_o / curr_o) * min(1.5, 15.0 / dt_mins)
-                vel_map[h_no] = round(max(-0.5, min(0.6, raw_vel)), 4)
-            else:
-                vel_map[h_no] = 0.0
+            hk = str(h_no)
+            prev_early = float(early_w.get(hk) or curr_o)
+            prev_late = float(mid_w.get(hk) or curr_o)
+            v_early = math.log(prev_early / curr_o) * min(1.3, 15.0 / dt_all) if (prev_early > 1.0 and curr_o > 1.0) else 0.0
+            v_late = math.log(prev_late / curr_o) * min(1.8, 5.0 / dt_late) if (prev_late > 1.0 and curr_o > 1.0) else 0.0
+            # Multi-pool corroboration: QIN/PLA tightening strengthens genuine insider late steam
+            q_early = float(early_q.get(hk) or 0.0)
+            q_now = float(last_q.get(hk) or 0.0)
+            q_bonus = 0.08 * min(1.0, max(-0.5, (q_now - q_early) / max(0.05, q_early))) if q_early > 0.01 else 0.0
+            comb_vel = 0.65 * v_late + 0.35 * v_early + q_bonus
+            vel_map[h_no] = round(max(-0.5, min(0.65, comb_vel)), 4)
         return vel_map
 
     async def _fetch_and_cache_local_results(
@@ -2249,25 +2506,20 @@ class HkjcQuantEngine:
         sum_pub_pla = sum(raw_pub_pla)
         pub_pla_probs = [p / sum_pub_pla for p in raw_pub_pla]
 
-        # 2.5 Pre-compute Benter 3.0 Dynamic Bayesian State-Space Priors & Permutation-Equivariant Set Attention
+        # 2.5 Pre-compute Benter 3.1 4D Dynamic Bayesian State-Space Priors, Continuous 1st-400m Early Speed & Analytical Set Attention
         n = len(runners)
         eff_weights_arr = np.array([r["weight_lbs"] - r["allowance_lbs"] for r in runners], dtype=np.float64)
         mean_eff_w = float(np.mean(eff_weights_arr))
         std_eff_w = max(2.5, float(np.std(eff_weights_arr)))
         ratings_arr = np.array([float(r["rating"]) for r in runners], dtype=np.float64)
         std_rt = max(2.0, float(np.std(ratings_arr)))
-        gs_arr = np.array([float(r["gate_speed"]) for r in runners], dtype=np.float64)
-        mean_gs = float(np.mean(gs_arr))
-        std_gs = max(5.0, float(np.std(gs_arr)))
         is_hv_f = 1.0 if venue_code == "HV" else 0.0
         is_awt_f = 1.0 if "全天候" in surface_str else 0.0
         is_narrow_f = 1.0 if ("C+3" in surface_str or "C " in surface_str or surface_str.endswith("C")) else 0.0
         dist_norm_f = (distance_m - 1400.0) / 400.0
 
         bayes_priors: List[Dict[str, float]] = []
-        v3_tokens = np.zeros((n, 8), dtype=np.float64)
-        X_v3 = np.zeros((n, NUM_V3_FEATURES), dtype=np.float64)
-
+        cont_gs: List[float] = []
         for idx, r in enumerate(runners):
             bp = self.bayes_tracker.predict_prior(
                 horse_code=str(r.get("horse_code") or ""),
@@ -2279,9 +2531,24 @@ class HkjcQuantEngine:
                 mean_field_rating=mean_rating,
                 days_since_last=int(r.get("days_since_last") or 28),
                 recent_positions=list(r.get("recent_positions") or []),
+                venue_code=venue_code,
                 trial_boost=float(r.get("trial_edge") or 0.0),
             )
             bayes_priors.append(bp)
+            # Replace discrete gate_speed bucket with continuous historical 1st-400m par speed adjustment
+            cont_val = max(35.0, min(98.0, float(r["gate_speed"]) + bp["first400_par_edge"] * 24.0))
+            r["continuous_gate_speed"] = round(cont_val, 1)
+            cont_gs.append(cont_val)
+
+        gs_arr = np.asarray(cont_gs, dtype=np.float64)
+        mean_gs = float(np.mean(gs_arr))
+        std_gs = max(5.0, float(np.std(gs_arr)))
+
+        v3_tokens = np.zeros((n, 8), dtype=np.float64)
+        X_v3 = np.zeros((n, NUM_V3_FEATURES), dtype=np.float64)
+
+        for idx, r in enumerate(runners):
+            bp = bayes_priors[idx]
             draw_norm = (float(r["draw"]) - (n + 1) / 2.0) / max(3.5, n / 2.0)
             gs_z = (gs_arr[idx] - mean_gs) / std_gs
             w_z = (eff_weights_arr[idx] - mean_eff_w) / std_eff_w
@@ -2329,10 +2596,14 @@ class HkjcQuantEngine:
             X_v3[idx, 23] = day_pace_bias * style_closer_tend
             X_v3[idx, 26] = math.log1p(bp["starts_known"])
             X_v3[idx, 27] = 1.0 if len(rec_pos_l) < 2 else 0.0
+            X_v3[idx, 28] = bp["first400_par_edge"]
+            X_v3[idx, 29] = bp["bayes_dist_slope"]
 
         set_attn_arr, early_cong_arr = self._v3_attn.forward(v3_tokens)
         X_v3[:, 24] = set_attn_arr
         X_v3[:, 25] = early_cong_arr
+        self._archive_prerace_features(race, X_v3, pub_probs)
+
         gbdt_res_raw = self._v3_gbdt.predict_residual(X_v3)
         gbdt_res_centered = gbdt_res_raw - float(np.mean(gbdt_res_raw)) if len(gbdt_res_raw) else gbdt_res_raw
         # Standalone Pure-Fundamental Stage-1 GBDT Probability for UI transparency
@@ -2340,7 +2611,7 @@ class HkjcQuantEngine:
         gbdt_exps = np.exp(np.clip(gbdt_res_centered - max_gb, -30.0, 30.0))
         p_gbdt_probs = gbdt_exps / max(1e-12, float(np.sum(gbdt_exps)))
 
-        # 3. Classical Benter 1.0 Logit Utility vs Gu-Benter 3.0 Stage-2 Calibrated Ensemble
+        # 3. Classical Benter 1.0 Logit Utility vs Gu-Benter 3.1 Stage-2 Calibrated Ensemble
         b1_logits: List[float] = []
         b2_logits: List[float] = []
 
@@ -2350,9 +2621,11 @@ class HkjcQuantEngine:
             eff_weight = r["weight_lbs"] - r["allowance_lbs"]
             bp = bayes_priors[idx]
             r["bayes_mu"] = bp["bayes_mu"]
+            r["bayes_dist_slope"] = bp["bayes_dist_slope"]
             r["bayes_sigma"] = bp["bayes_sigma"]
             r["tj_eb_synergy"] = bp["tj_eb_synergy"]
             r["last400_par_edge"] = bp["last400_par_edge"]
+            r["first400_par_edge"] = bp["first400_par_edge"]
             r["ground_loss_edge"] = bp["ground_loss_edge"]
             r["set_attn_score"] = round(float(set_attn_arr[idx]), 3)
             r["early_congestion"] = round(float(early_cong_arr[idx]), 3)
@@ -2541,8 +2814,9 @@ class HkjcQuantEngine:
                 flb_adj = 0.06
             else:
                 flb_adj = 0.0
-            gbdt_term = float(gbdt_res_centered[idx]) * 0.08 if len(gbdt_res_centered) > idx else 0.0
-            b2_u = 0.99 * eff_pub_log + 0.68 * fundamental_composite + gbdt_term + flb_adj
+            gbdt_term = float(gbdt_res_centered[idx]) * 0.085 if len(gbdt_res_centered) > idx else 0.0
+            attn_term = float(set_attn_arr[idx]) * 0.04 if len(set_attn_arr) > idx else 0.0
+            b2_u = 0.99 * eff_pub_log + 0.68 * fundamental_composite + gbdt_term + attn_term + flb_adj
             b2_logits.append(b2_u)
 
         max_b1 = max(b1_logits)
@@ -2574,29 +2848,39 @@ class HkjcQuantEngine:
         norm_b2 = sum(shrunk_b2)
         b2_probs = [p / norm_b2 for p in shrunk_b2]
 
-        # 4. V3 Heteroscedastic Latent Performance + 10,000-Trial Vectorized Monte Carlo Simulation
-        # Replaces static Discounted Harville with empirical simulated Top-3 / QIN / QPL / FCT / TRI / 3T distributions
+        # 4. V3.1 Common-Pace-Factor Correlated + Antithetic 20,000-Trial Monte Carlo Simulation
         n = len(runners)
         place_pays_three = n >= 7
         horse_nos_list = [int(r["horse_no"]) for r in runners]
         mc_sigmas: List[float] = []
         mc_skews: List[float] = []
+        mc_pace_loads: List[float] = []
         for idx, r in enumerate(runners):
             st_c = r["style_code"]
             b_sig = float(r.get("bayes_sigma", 0.90))
             base_sig = 0.65 * (0.72 + (float(r["sigma_hetero"]) - 0.65) * 0.55) + 0.35 * (0.75 + (b_sig - 0.30) * 0.45)
             skew_v = 0.0
+            lam_p = 0.0
             if st_c == "GRINDER" or r["sigma_hetero"] <= 0.78:
                 base_sig *= 0.86
                 skew_v = -0.10
+                lam_p = 0.08
+            elif st_c == "LEADER":
+                lam_p = -0.32 if pace_regime == "FAST_PACE_COLLAPSE" else -0.22
+                if pace_regime == "FAST_PACE_COLLAPSE":
+                    base_sig *= 1.12
+                    skew_v = -0.18
+            elif st_c == "ON_PACE":
+                lam_p = -0.12
             elif st_c == "CLOSER":
                 base_sig *= 1.14
                 skew_v = 0.25 if pace_regime == "FAST_PACE_COLLAPSE" else 0.14
-            elif st_c == "LEADER" and pace_regime == "FAST_PACE_COLLAPSE":
-                base_sig *= 1.12
-                skew_v = -0.18
+                lam_p = 0.34 if pace_regime == "FAST_PACE_COLLAPSE" else 0.26
+            else:
+                lam_p = 0.06
             mc_sigmas.append(round(max(0.72, min(1.36, base_sig)), 3))
             mc_skews.append(round(skew_v, 3))
+            mc_pace_loads.append(round(lam_p, 3))
             r["mc_sigma"] = mc_sigmas[-1]
 
         mc_res = run_heteroscedastic_monte_carlo(
@@ -2605,7 +2889,8 @@ class HkjcQuantEngine:
             win_probs=b2_probs,
             sigmas=mc_sigmas,
             skews=mc_skews,
-            n_sims=10000,
+            pace_loadings=mc_pace_loads,
+            n_sims=20000,
             place_pays_three=place_pays_three,
         )
         mc_place_probs = mc_res["place_probs"]
@@ -2663,12 +2948,25 @@ class HkjcQuantEngine:
             m_pla_odds = r["market_place_odds"]
 
             raw_mc_place = float(mc_place_probs.get(int(r["horse_no"]), p_b2))
-            # Blend 10,000-trial Heteroscedastic Monte Carlo place prob with HKJC live Place pool consensus
+            # Blend 20,000-trial Antithetic Monte Carlo place prob with HKJC live Place pool consensus
             mkt_pla_imp = min(0.92, 0.825 / max(1.05, m_pla_odds))
             p_top_place = min(0.95, 0.78 * raw_mc_place + 0.22 * mkt_pla_imp)
 
-            pred_close_win = m_win_odds
-            pred_close_pla = m_pla_odds
+            # Predicted Closing Odds Discount Model:
+            # Estimate expected closing pool dilution before jump for live-steaming / high cross-pool runners
+            # so marginal +5% EV tickets whose final dividend compresses into -EV are filtered out!
+            mins_rem = race.get("minutes_to_post")
+            time_mult = 1.0 if (mins_rem is None or mins_rem <= 0) else min(1.4, max(0.35, float(mins_rem) / 10.0))
+            if race.get("status") == "SETTLED":
+                # Already settled race -> odds ARE official closing odds
+                pred_close_win = m_win_odds
+                pred_close_pla = m_pla_odds
+            else:
+                steam_press = max(0.0, float(r.get("odds_velocity") or 0.0) * 0.14 + max(0.0, float(r.get("win_odds_drop_pct") or 0.0) - 8.0) * 0.002)
+                cpr_press = max(0.0, float(r.get("cross_pool_ratio") or 1.0) - 1.15) * 0.08
+                close_damp = min(0.11, (steam_press + cpr_press) * time_mult)
+                pred_close_win = round(max(1.05, 1.0 + (m_win_odds - 1.0) * (1.0 - close_damp)), 2)
+                pred_close_pla = round(max(1.02, 1.0 + (m_pla_odds - 1.0) * (1.0 - close_damp * 0.80)), 2)
 
             win_ev_pct = round((p_b2 * pred_close_win - 1.0) * 100.0, 1)
             place_ev_pct = round((p_top_place * pred_close_pla - 1.0) * 100.0, 1)
@@ -4186,26 +4484,51 @@ class HkjcQuantEngine:
         new_races_learned = int(model_state.get("races_learned", 0)) + 1
         new_version = f"3.{new_gen}.0"
 
-        # Update Dynamic Bayesian State-Space Tracker & Empirical Bayes Trainer×Jockey Matrix post-race
+        # Update Dynamic 4D Bayesian State-Space Tracker, Track×Dist×Class Par Sectionals & Archive Outcomes
         lr_cache = race.get("_lr_cache") or {}
         sec_map = lr_cache.get("runner_sectionals") or {}
-        valid_l4s = [
-            float(sv["last400"])
+        par_info = lookup_sectional_par(
+            self.bayes_tracker.sectional_pars,
+            str(race.get("venue_code") or "ST"),
+            str(race.get("surface") or "草地"),
+            int(race.get("distance_m") or 1200),
+            str(race.get("race_class") or ""),
+        )
+        e4_par = float(par_info["early400_par"])
+        l4_par = float(par_info["last400_par"])
+        pace_sl = float(par_info["pace_slope"])
+        e4_vals = [
+            float(sv["splits"][0])
             for sv in sec_map.values()
-            if isinstance(sv, dict) and sv.get("last400") and 17.0 <= float(sv["last400"]) <= 29.5
+            if isinstance(sv, dict) and sv.get("splits") and 10.0 <= float(sv["splits"][0]) <= 30.0
         ]
-        race_med_l4 = float(np.median(valid_l4s)) if valid_l4s else None
+        race_e4_med = float(np.median(e4_vals)) if e4_vals else e4_par
+        adj_l4_par = l4_par + pace_sl * (e4_par - race_e4_med)
+
         n_f = max(2, len(runners))
         raw_imp_upd = [1.0 / max(1.05, float(ru["market_win_odds"])) for ru in runners]
         sum_imp_upd = sum(raw_imp_upd)
         mkt_p_map = {int(ru["horse_no"]): raw_imp_upd[i] / sum_imp_upd for i, ru in enumerate(runners)}
         bayes_outcomes = []
+        upd_horses: List[str] = []
+        upd_tjs: List[str] = []
+        m_dt = str(self.meeting_info.get("date") or "")
         for item in ordered_runners:
             ru_o = item["runner"]
             h_no_o = int(ru_o["horse_no"])
+            hc_o = str(ru_o.get("horse_code") or "")
+            tr_o = str(ru_o.get("trainer") or "")
+            jk_o = str(ru_o.get("jockey") or "")
+            if hc_o:
+                upd_horses.append(hc_o)
+            if tr_o and jk_o:
+                upd_tjs.append(f"{tr_o}|{jk_o}")
             sec_r = sec_map.get(str(h_no_o)) or {}
             l4 = sec_r.get("last400")
-            par_diff = (race_med_l4 - float(l4)) if (l4 and race_med_l4 and 17.0 <= float(l4) <= 29.5) else None
+            splits_o = sec_r.get("splits") or []
+            f4 = float(splits_o[0]) if splits_o and 10.0 <= float(splits_o[0]) <= 30.0 else None
+            par_diff = (adj_l4_par - float(l4)) if (l4 and 17.0 <= float(l4) <= 29.5) else None
+            f400_diff = (e4_par - f4) if (f4 is not None) else None
             in_nums = [int(x) for x in re.findall(r"\d+", item.get("in_running") or "")]
             g_loss = min(0.35, max(0.0, (in_nums[0] - item["pos"]) * 0.05)) if (in_nums and (par_diff or 0.0) > 0.12) else 0.0
             inc_str = ""
@@ -4215,14 +4538,15 @@ class HkjcQuantEngine:
                     break
             bayes_outcomes.append(
                 {
-                    "horse_code": ru_o.get("horse_code", ""),
-                    "trainer": ru_o.get("trainer", ""),
-                    "jockey": ru_o.get("jockey", ""),
+                    "horse_code": hc_o,
+                    "trainer": tr_o,
+                    "jockey": jk_o,
                     "finish_pos": item["pos"],
                     "field_size": n_f,
                     "beaten_lengths": item["beaten_len"],
                     "mkt_win_prob": mkt_p_map.get(h_no_o, 1.0 / n_f),
                     "par_last400_diff": par_diff,
+                    "first400_par_diff": f400_diff,
                     "ground_loss_score": g_loss,
                     "censored_boost": _extract_nlp_steward_tags(inc_str)["boost"],
                     "rating": ru_o.get("rating", 60),
@@ -4230,12 +4554,27 @@ class HkjcQuantEngine:
             )
         self.bayes_tracker.update_race(
             {
-                "date": self.meeting_info.get("date", ""),
+                "date": m_dt,
+                "venue_code": race.get("venue_code", "ST"),
                 "distance_m": race.get("distance_m", 1200),
                 "surface": race.get("surface", "草地"),
             },
             bayes_outcomes,
         )
+        # Persist updated 4D Bayes posteriors & archive outcome positions to SQLite (survives restarts!)
+        if m_dt > "2026-11-29":
+            self._persist_bayes_state_to_db(upd_horses, upd_tjs, m_dt)
+        try:
+            with self.db._connect() as conn:
+                for item in ordered_runners:
+                    conn.execute(
+                        "UPDATE hkjc_prerace_feature_archive SET outcome_pos = ? WHERE race_id = ? AND horse_no = ?",
+                        (int(item["pos"]), race["race_id"], int(item["runner"]["horse_no"])),
+                    )
+        except Exception:
+            pass
+        if m_dt > "2026-11-29":
+            self.maybe_rolling_retrain_v3()
 
         model_state["version"] = new_version
         model_state["generation"] = new_gen

@@ -1,9 +1,11 @@
 """
-HKJC Quant 3.0 Core Model Architecture (Gu-Benter 3.0):
-1. Listwise Plackett-Luce GBDT (Market-Residual Booster)
-2. Permutation-Equivariant Multi-Head Set Attention (Cross-Horse Pace & Hierarchy Interaction)
-3. Dynamic Bayesian State-Space Rating (Glicko / Kalman mu_i, sigma_i^2) + Empirical Bayes Trainer×Jockey Synergy
-4. Heteroscedastic Latent Performance + 10,000-Trial Vectorized Monte Carlo Exotic Pricer (PLA / QIN / QPL / FCT / TRI / 3T)
+HKJC Quant 3.1 Core Model Architecture (Gu-Benter 3.1):
+1. Two-Stage Listwise Plackett-Luce GBDT (Pure Fundamental Tree Booster + Market Meta-Layer)
+2. Permutation-Equivariant Multi-Head Set Attention with Exact Analytical Backpropagation
+3. Multi-Dimensional 4D Dynamic Bayesian State-Space Rating (mu_base, beta_dist, delta_hv, delta_awt, sigma)
+   + Empirical Bayes Trainer×Jockey Synergy + Track×Distance×Class Par Sectionals & First-400m Early Speed
+4. Common Pace-Factor Correlated + Antithetic 20,000-Trial Vectorized Monte Carlo Exotic Pricer
+   (PLA / QIN / QPL / FCT / TRI / 3T)
 """
 
 from __future__ import annotations
@@ -17,26 +19,26 @@ import numpy as np
 
 # Exact ordered feature list fed into Listwise Plackett-Luce GBDT (zero future leakage)
 V3_FEATURE_NAMES: List[str] = [
-    "mkt_log_prob",          # log(market implied win prob)
-    "mkt_prob",              # market implied win prob
-    "bayes_mu",              # Dynamic Bayesian State-Space skill mean μ_i
+    "mkt_log_prob",          # Masked (0.0) in Pure Stage-1 Fundamental GBDT
+    "mkt_prob",              # Masked (0.0) in Pure Stage-1 Fundamental GBDT
+    "bayes_mu",              # 4D State-Space projected skill mean μ_i(dist, venue, surface)
     "bayes_sigma",           # Dynamic Bayesian epistemic uncertainty σ_i
     "form_score",            # Recency-weighted last6run form
-    "last400_par_edge",      # Official historical last-400m split vs race par (positive = faster kick)
+    "last400_par_edge",      # Pace-adjusted historical last-400m split vs Track×Dist×Class Par (+ = faster kick)
     "ground_loss_edge",      # Past wide-trip / ground-loss recovery metric
-    "trial_edge",            # Recent Barrier Trial / Trackwork fitness & comment score
-    "odds_velocity",         # Intraday T-15m -> Gate log-odds steam velocity (+ = money steaming in)
+    "trial_edge",            # Live Barrier Trial & Trackwork fitness score (from HKJC BTResult/TrackWork)
+    "odds_velocity",         # Multi-pool T-30m -> Gate late-steam velocity
     "cross_pool_ratio",      # Smart-money ratio (QIN+PLA implied vs WIN implied)
     "tj_eb_synergy",         # Multi-season Empirical Bayes Trainer × Jockey excess top-3 alpha
     "weight_diff_z",         # Carried weight vs field mean (standardized)
-    "rating_z",              # Official rating vs field mean (standardized)
-    "rating_delta",          # Rating drop/rise since prior run
+    "rating_z",              # Official Horse Rating vs field mean (standardized)
+    "rating_delta",          # Official Rating drop/rise since prior run
     "draw_norm",             # Normalized barrier draw in [-1, 1]
     "dist_m_norm",           # Race distance normalized (dist - 1400) / 400
     "is_hv",                 # 1.0 if Happy Valley else 0.0
     "is_awt",                # 1.0 if All-Weather Dirt else 0.0
     "is_narrow_course",      # 1.0 if C / C+3 course else 0.0
-    "gate_speed_z",          # Intrinsic gate speed vs race mean
+    "gate_speed_z",          # Continuous early first-400m speed + style z-score
     "censored_boost",        # Official Stewards' Report censored excuse rebound boost
     "days_since_norm",       # Normalized days since last start
     "intraday_draw_proj",    # Today's learned intraday draw bias × draw_norm
@@ -45,14 +47,11 @@ V3_FEATURE_NAMES: List[str] = [
     "early_congestion",      # Set Attention peer early-speed collision density at runner's draw
     "starts_count_log",      # log1p(known historical starts)
     "is_low_sample_newcomer",# 1.0 if < 2 prior official starts
+    "first400_par_edge",     # Continuous historical 1st-400m early speed vs Track×Dist×Class Par
+    "bayes_dist_slope",      # Learned horse distance preference β_dist,i × dist_norm
 ]
 
 NUM_V3_FEATURES = len(V3_FEATURE_NAMES)
-
-
-def _sigmoid(x: np.ndarray) -> np.ndarray:
-    x_c = np.clip(x, -30.0, 30.0)
-    return 1.0 / (1.0 + np.exp(-x_c))
 
 
 def _softmax_1d(x: np.ndarray) -> np.ndarray:
@@ -62,12 +61,39 @@ def _softmax_1d(x: np.ndarray) -> np.ndarray:
     return e / max(1e-12, s)
 
 
+def make_par_key(venue: str, surface: str, distance_m: int, race_class: str = "") -> str:
+    surf_tag = "AWT" if "全天候" in (surface or "") else "TURF"
+    cls_tag = "HI" if any(k in (race_class or "") for k in ("一", "二", "級")) else ("LOW" if "五" in (race_class or "") else "MID")
+    return f"{venue}|{surf_tag}|{int(distance_m)}|{cls_tag}"
+
+
+def lookup_sectional_par(
+    pars: Dict[str, Dict[str, float]],
+    venue: str,
+    surface: str,
+    distance_m: int,
+    race_class: str = "",
+) -> Dict[str, float]:
+    surf_tag = "AWT" if "全天候" in (surface or "") else "TURF"
+    for k in (
+        make_par_key(venue, surface, distance_m, race_class),
+        f"{venue}|{surf_tag}|{int(distance_m)}|MID",
+        f"{venue}|{surf_tag}|{int(distance_m)}",
+        f"ANY|{surf_tag}|{int(distance_m)}",
+    ):
+        if k in pars:
+            return pars[k]
+    return {"early400_par": 24.0, "last400_par": 23.4, "pace_slope": 0.35}
+
+
 # ---------------------------------------------------------------------------
-# 1. Dynamic Bayesian State-Space Rating + Empirical Bayes Trainer × Jockey
+# 1. 4D Dynamic Bayesian State-Space Rating + Empirical Bayes Trainer × Jockey
 # ---------------------------------------------------------------------------
 class DynamicBayesianStateTracker:
     """
-    Maintains chronological Glicko/Kalman horse ability posteriors N(mu_i, sigma_i^2)
+    Maintains chronological 4D Kalman/Glicko horse ability posteriors:
+      mu_i(race) = mu_base + beta_dist * dist_norm + delta_hv * is_hv + delta_awt * is_awt
+    plus epistemic uncertainty sigma_i, Track×Dist×Class sectional par edges (1st 400m & pace-adjusted last 400m),
     and Empirical Bayes shrunk Trainer × Jockey excess Top-3 / Win partnership Alpha.
     """
 
@@ -75,6 +101,7 @@ class DynamicBayesianStateTracker:
         self.horses: Dict[str, Dict[str, Any]] = {}
         self.tj_stats: Dict[str, Dict[str, float]] = {}
         self.horse_sectionals: Dict[str, List[Dict[str, float]]] = {}
+        self.sectional_pars: Dict[str, Dict[str, float]] = {}
         if prior_state:
             self.load_dict(prior_state)
 
@@ -83,6 +110,7 @@ class DynamicBayesianStateTracker:
         cloned.horses = {k: dict(v) for k, v in self.horses.items()}
         cloned.tj_stats = {k: dict(v) for k, v in self.tj_stats.items()}
         cloned.horse_sectionals = {k: [dict(x) for x in v] for k, v in self.horse_sectionals.items()}
+        cloned.sectional_pars = {k: dict(v) for k, v in self.sectional_pars.items()}
         return cloned
 
     def export_dict(self) -> Dict[str, Any]:
@@ -90,6 +118,7 @@ class DynamicBayesianStateTracker:
             "horses": self.horses,
             "tj_stats": self.tj_stats,
             "horse_sectionals": self.horse_sectionals,
+            "sectional_pars": self.sectional_pars,
         }
 
     def load_dict(self, data: Dict[str, Any]) -> None:
@@ -97,6 +126,9 @@ class DynamicBayesianStateTracker:
         self.tj_stats = {str(k): dict(v) for k, v in (data.get("tj_stats") or {}).items()}
         self.horse_sectionals = {
             str(k): [dict(x) for x in v] for k, v in (data.get("horse_sectionals") or {}).items()
+        }
+        self.sectional_pars = {
+            str(k): dict(v) for k, v in (data.get("sectional_pars") or {}).items()
         }
 
     def predict_prior(
@@ -110,39 +142,50 @@ class DynamicBayesianStateTracker:
         mean_field_rating: float,
         days_since_last: int,
         recent_positions: List[int],
+        venue_code: str = "ST",
         trial_boost: float = 0.0,
     ) -> Dict[str, float]:
+        dist_norm = (float(distance_m) - 1400.0) / 400.0
+        is_hv = 1.0 if venue_code == "HV" else 0.0
+        is_awt = 1.0 if "全天候" in (surface or "") else 0.0
+
         h_rec = self.horses.get(horse_code) if horse_code else None
         if h_rec:
-            mu = float(h_rec.get("mu", 0.0))
+            mu_base = float(h_rec.get("mu_base", h_rec.get("mu", 0.0)))
+            beta_dist = float(h_rec.get("beta_dist", 0.0))
+            delta_hv = float(h_rec.get("delta_hv", 0.0))
+            delta_awt = float(h_rec.get("delta_awt", 0.0))
             sigma = float(h_rec.get("sigma", 0.95))
+
             d_gap = max(0, days_since_last)
-            # Mean reversion toward class rating on extended layoffs
-            mu_prior = mu * math.exp(-0.0022 * max(0, d_gap - 21))
-            var = sigma * sigma + 0.0020 * d_gap
+            decay = math.exp(-0.0020 * max(0, d_gap - 21))
+            mu_proj = (mu_base + beta_dist * dist_norm + delta_hv * is_hv + delta_awt * is_awt) * decay
+            dist_term = beta_dist * dist_norm * decay
+
+            var = sigma * sigma + 0.0018 * d_gap
             last_dist = int(h_rec.get("last_dist", distance_m) or distance_m)
             last_surf = str(h_rec.get("last_surface", surface) or surface)
             last_tr = str(h_rec.get("last_trainer", trainer) or trainer)
             last_rt = float(h_rec.get("last_rating", rating) or rating)
             if abs(distance_m - last_dist) >= 400:
-                var += 0.045
-            if ("全天候" in surface) != ("全天候" in last_surf):
-                var += 0.080
+                var += 0.040
+            if is_awt != (1.0 if "全天候" in last_surf else 0.0):
+                var += 0.075
             if trainer and last_tr and trainer != last_tr:
                 var += 0.040
             if abs(rating - last_rt) >= 5.0:
-                var += 0.030
-            sigma_prior = min(1.32, max(0.30, math.sqrt(var)))
+                var += 0.025
+            sigma_prior = min(1.32, max(0.28, math.sqrt(var)))
             starts_known = int(h_rec.get("starts", len(recent_positions)))
         else:
-            # Cold-start Bayesian prior from official rating edge + last6run bootstrap + trial fitness
+            dist_term = 0.0
             if recent_positions:
                 w = [0.76 ** i for i in range(len(recent_positions))]
                 pos_s = sum(wi * ((7.2 - p) / 11.0) for wi, p in zip(w, recent_positions)) / max(1e-6, sum(w))
-                mu_prior = pos_s * 0.55 + (rating - mean_field_rating) * 0.015
+                mu_proj = pos_s * 0.52 + (rating - mean_field_rating) * 0.015
                 sigma_prior = min(1.28, max(0.55, 1.15 - 0.09 * min(6, len(recent_positions))))
             else:
-                mu_prior = (rating - mean_field_rating) * 0.012 + trial_boost * 0.35
+                mu_proj = (rating - mean_field_rating) * 0.012 + trial_boost * 0.35
                 sigma_prior = 1.25 - (0.08 if abs(trial_boost) > 0.05 else 0.0)
             starts_known = len(recent_positions)
 
@@ -151,7 +194,6 @@ class DynamicBayesianStateTracker:
         tj_rec = self.tj_stats.get(tj_key)
         if tj_rec and tj_rec.get("starts", 0) >= 1:
             n_st = float(tj_rec["starts"])
-            # Excess wins + top3 vs market baseline, regularized with pseudocount alpha = 15
             ex_w = float(tj_rec.get("wins", 0.0)) - float(tj_rec.get("exp_wins", 0.0))
             ex_t3 = float(tj_rec.get("top3", 0.0)) - float(tj_rec.get("exp_top3", 0.0))
             tj_alpha = (ex_w * 1.4 + ex_t3 * 0.7) / (n_st + 15.0)
@@ -159,22 +201,27 @@ class DynamicBayesianStateTracker:
         else:
             tj_alpha = 0.0
 
-        # Historical Sectional Closing Kick & Ground-Loss Edge
+        # Track×Dist×Class Par-Adjusted Sectional Speed & Continuous Early 1st-400m Speed
         sec_hist = self.horse_sectionals.get(horse_code) or []
         if sec_hist:
             w_s = [0.75 ** i for i in range(len(sec_hist))]
-            l400_edge = sum(ws * float(s.get("par_diff", 0.0)) for ws, s in zip(w_s, sec_hist)) / max(1e-6, sum(w_s))
-            g_loss = sum(ws * float(s.get("ground_loss", 0.0)) for ws, s in zip(w_s, sec_hist)) / max(1e-6, sum(w_s))
+            ws_sum = max(1e-6, sum(w_s))
+            l400_edge = sum(ws * float(s.get("par_diff", 0.0)) for ws, s in zip(w_s, sec_hist)) / ws_sum
+            f400_edge = sum(ws * float(s.get("first400_diff", 0.0)) for ws, s in zip(w_s, sec_hist)) / ws_sum
+            g_loss = sum(ws * float(s.get("ground_loss", 0.0)) for ws, s in zip(w_s, sec_hist)) / ws_sum
         else:
             l400_edge = 0.0
+            f400_edge = 0.0
             g_loss = 0.0
 
         return {
-            "bayes_mu": round(mu_prior, 4),
+            "bayes_mu": round(max(-2.5, min(2.5, mu_proj)), 4),
+            "bayes_dist_slope": round(max(-1.0, min(1.0, dist_term)), 4),
             "bayes_sigma": round(sigma_prior, 4),
             "tj_eb_synergy": round(tj_alpha, 4),
-            "last400_par_edge": round(max(-0.85, min(0.85, l400_edge)), 4),
-            "ground_loss_edge": round(max(-0.5, min(0.85, g_loss)), 4),
+            "last400_par_edge": round(max(-0.90, min(0.90, l400_edge)), 4),
+            "first400_par_edge": round(max(-0.90, min(0.90, f400_edge)), 4),
+            "ground_loss_edge": round(max(-0.50, min(0.85, g_loss)), 4),
             "starts_known": starts_known,
         }
 
@@ -183,24 +230,26 @@ class DynamicBayesianStateTracker:
         race_meta: Dict[str, Any],
         runners_outcomes: List[Dict[str, Any]],
     ) -> None:
-        """
-        Sequential Kalman/Glicko update strictly AFTER race settlement.
-        Each item in runners_outcomes contains:
-          horse_code, trainer, jockey, finish_pos, field_size, beaten_lengths,
-          mkt_win_prob, par_last400_diff, ground_loss_score, censored_boost, rating
-        """
         if not runners_outcomes:
             return
         dist_m = int(race_meta.get("distance_m", 1200) or 1200)
+        venue_code = str(race_meta.get("venue_code") or race_meta.get("venue") or "ST")
         surface = str(race_meta.get("surface", "草地") or "草地")
         race_date = str(race_meta.get("date", "") or "")
         n_field = max(2, len(runners_outcomes))
 
-        # Compute field mean prior mu before updating
-        pre_mus = [
-            float((self.horses.get(str(o.get("horse_code", ""))) or {}).get("mu", 0.0))
-            for o in runners_outcomes
-        ]
+        dist_norm = (float(dist_m) - 1400.0) / 400.0
+        is_hv = 1.0 if venue_code == "HV" else 0.0
+        is_awt = 1.0 if "全天候" in surface else 0.0
+
+        pre_mus = []
+        for o in runners_outcomes:
+            rec = self.horses.get(str(o.get("horse_code", ""))) or {}
+            m_b = float(rec.get("mu_base", rec.get("mu", 0.0)))
+            b_d = float(rec.get("beta_dist", 0.0))
+            d_h = float(rec.get("delta_hv", 0.0))
+            d_a = float(rec.get("delta_awt", 0.0))
+            pre_mus.append(m_b + b_d * dist_norm + d_h * is_hv + d_a * is_awt)
         field_mean_mu = sum(pre_mus) / max(1, len(pre_mus))
 
         for o in runners_outcomes:
@@ -214,9 +263,9 @@ class DynamicBayesianStateTracker:
             beaten_l = float(o.get("beaten_lengths") or max(0.0, (pos - 1) * 1.1))
             cen_b = float(o.get("censored_boost") or 0.0)
             par_diff = o.get("par_last400_diff")
+            f400_diff = o.get("first400_par_diff")
             g_loss = float(o.get("ground_loss_score") or 0.0)
 
-            # Update Empirical Bayes Trainer × Jockey partnership stats
             if trainer and jockey:
                 tj_key = f"{trainer}|{jockey}"
                 rec = self.tj_stats.setdefault(
@@ -226,20 +275,21 @@ class DynamicBayesianStateTracker:
                 rec["wins"] += 1.0 if pos == 1 else 0.0
                 rec["top3"] += 1.0 if pos <= 3 else 0.0
                 rec["exp_wins"] += mkt_p
-                # Harville approx expected top-3 under public market
                 rec["exp_top3"] += min(0.90, mkt_p * (2.6 if n_field >= 7 else 1.8))
 
             if not h_code:
                 continue
 
-            # Standardized realized performance observation y_i in [-1.8, +1.8]
             rank_score = ((n_field + 1.0) / 2.0 - pos) / max(2.0, n_field / 2.0)
             margin_score = max(-1.5, min(1.0, (3.2 - beaten_l) / 4.2))
             sec_bonus = max(-0.4, min(0.4, float(par_diff or 0.0) * 0.45))
             obs_perf = 0.58 * rank_score + 0.32 * margin_score + 0.10 * sec_bonus + max(0.0, cen_b * 0.45)
 
             prev = self.horses.get(h_code) or {
-                "mu": 0.0,
+                "mu_base": 0.0,
+                "beta_dist": 0.0,
+                "delta_hv": 0.0,
+                "delta_awt": 0.0,
                 "sigma": 1.15,
                 "starts": 0,
                 "last_date": race_date,
@@ -248,16 +298,31 @@ class DynamicBayesianStateTracker:
                 "last_trainer": trainer,
                 "last_rating": float(o.get("rating", 60.0) or 60.0),
             }
-            mu_prev = float(prev["mu"])
-            var_prev = min(1.75, float(prev["sigma"]) ** 2 + 0.03)
-            var_obs = 0.62  # Intrinsic horse-race outcome observation variance
+            mu_b = float(prev.get("mu_base", prev.get("mu", 0.0)))
+            b_d = float(prev.get("beta_dist", 0.0))
+            d_hv = float(prev.get("delta_hv", 0.0))
+            d_awt = float(prev.get("delta_awt", 0.0))
+            mu_prev = mu_b + b_d * dist_norm + d_hv * is_hv + d_awt * is_awt
+
+            var_prev = min(1.75, float(prev.get("sigma", 1.15)) ** 2 + 0.03)
+            var_obs = 0.62
             kalman_k = var_prev / (var_prev + var_obs)
             expected_perf = max(-1.2, min(1.2, (mu_prev - field_mean_mu) * 0.72))
-            mu_new = max(-2.5, min(2.5, mu_prev + kalman_k * (obs_perf - expected_perf)))
+            innov = obs_perf - expected_perf
+
+            # 4D State-Space Multi-Factor Update with L2 shrinkage on specialty slopes
+            mu_b_new = max(-2.2, min(2.2, mu_b + kalman_k * 0.85 * innov))
+            b_d_new = max(-0.75, min(0.75, 0.96 * b_d + kalman_k * 0.28 * dist_norm * innov))
+            d_hv_new = max(-0.65, min(0.65, (0.97 * d_hv + kalman_k * 0.25 * innov) if is_hv > 0.5 else 0.98 * d_hv))
+            d_awt_new = max(-0.75, min(0.75, (0.97 * d_awt + kalman_k * 0.30 * innov) if is_awt > 0.5 else 0.98 * d_awt))
             sigma_new = max(0.28, math.sqrt((1.0 - kalman_k) * var_prev))
 
             self.horses[h_code] = {
-                "mu": round(mu_new, 4),
+                "mu_base": round(mu_b_new, 4),
+                "beta_dist": round(b_d_new, 4),
+                "delta_hv": round(d_hv_new, 4),
+                "delta_awt": round(d_awt_new, 4),
+                "mu": round(mu_b_new, 4),  # backward compat
                 "sigma": round(sigma_new, 4),
                 "starts": int(prev.get("starts", 0)) + 1,
                 "last_date": race_date or prev.get("last_date", ""),
@@ -267,12 +332,13 @@ class DynamicBayesianStateTracker:
                 "last_rating": float(o.get("rating", prev.get("last_rating", 60.0)) or 60.0),
             }
 
-            if par_diff is not None or abs(g_loss) > 0.01:
+            if par_diff is not None or f400_diff is not None or abs(g_loss) > 0.01:
                 hist = self.horse_sectionals.setdefault(h_code, [])
                 hist.insert(
                     0,
                     {
                         "par_diff": round(float(par_diff or 0.0), 4),
+                        "first400_diff": round(float(f400_diff or 0.0), 4),
                         "ground_loss": round(g_loss, 4),
                     },
                 )
@@ -280,17 +346,17 @@ class DynamicBayesianStateTracker:
 
 
 # ---------------------------------------------------------------------------
-# 2. Permutation-Equivariant Multi-Head Set Attention (Cross-Horse Interaction)
+# 2. Permutation-Equivariant 2-Head Set Attention with Exact Analytical Backprop
 # ---------------------------------------------------------------------------
 class SetCrossHorseAttention:
     """
     2-Head Permutation-Equivariant Self-Attention over all N horses in a race.
-    Computes non-IIA cross-horse pace collisions (Head 0) and closing/class context (Head 1).
-    Weights are learned directly on historical Plackett-Luce folds via finite-diff / analytical Adam.
+    Head 0: Early Pace-Collision Attention (first400 speed, draw, distance, narrow course).
+    Head 1: Strength Hierarchy & Closing Space Attention (4D Bayes μ, form, sectional kick, weight).
+    Supports exact analytical Plackett-Luce backpropagation!
     """
 
     def __init__(self, weights_dict: Optional[Dict[str, Any]] = None) -> None:
-        # 8 compact token features per horse
         self.d_in = 8
         self.d_k = 4
         self.n_heads = 2
@@ -300,23 +366,19 @@ class SetCrossHorseAttention:
             self._init_default_structured()
 
     def _init_default_structured(self) -> None:
-        # Token order:
-        # 0: gate_speed_z, 1: draw_norm, 2: dist_m_norm, 3: is_narrow_course,
-        # 4: bayes_mu, 5: mkt_prob_z, 6: last400_par_edge, 7: weight_diff_z
-        # Default domain-structured weights before multi-season training override:
         self.Wq = [np.zeros((self.d_in, self.d_k), dtype=np.float64) for _ in range(2)]
         self.Wk = [np.zeros((self.d_in, self.d_k), dtype=np.float64) for _ in range(2)]
         self.Wv = [np.zeros((self.d_in, self.d_k), dtype=np.float64) for _ in range(2)]
-        # Head 0: Pace Collision Attention (gate speed × draw × distance × narrow course)
+        # Head 0: Pace Collision Map
         self.Wq[0][0, 0] = 1.2; self.Wq[0][1, 1] = 0.9; self.Wq[0][2, 2] = -0.6; self.Wq[0][3, 3] = 0.8
         self.Wk[0][0, 0] = 1.2; self.Wk[0][1, 1] = 0.8; self.Wk[0][2, 2] = -0.6; self.Wk[0][3, 3] = 0.7
         self.Wv[0][0, 0] = 1.0; self.Wv[0][1, 1] = 0.7; self.Wv[0][5, 2] = 0.6; self.Wv[0][6, 3] = -0.5
-        # Head 1: Class / Closer vs Leader Hierarchy Attention
+        # Head 1: Hierarchy / Closing Context
         self.Wq[1][4, 0] = 1.0; self.Wq[1][5, 1] = 1.0; self.Wq[1][6, 2] = 0.9; self.Wq[1][7, 3] = 0.5
         self.Wk[1][4, 0] = 0.9; self.Wk[1][5, 1] = 1.1; self.Wk[1][0, 2] = -0.8; self.Wk[1][7, 3] = 0.4
         self.Wv[1][4, 0] = 0.8; self.Wv[1][5, 1] = 0.9; self.Wv[1][0, 2] = -0.7; self.Wv[1][6, 3] = 0.8
         self.w_out = np.array([-0.18, -0.06, -0.08, 0.14, 0.12, -0.10, 0.08, 0.14], dtype=np.float64)
-        self.scale = 0.28
+        self.scale = 0.25
 
     def export_dict(self) -> Dict[str, Any]:
         return {
@@ -352,21 +414,16 @@ class SetCrossHorseAttention:
         self.w_out = vec[idx : idx + self.n_heads * self.d_k].copy(); idx += self.n_heads * self.d_k
         self.scale = float(vec[idx])
 
-    def forward(self, tokens: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        """
-        tokens: shape (N, 8). Strictly permutation-equivariant.
-        Returns:
-          attn_logit_adj: shape (N,), zero-mean per race
-          early_congestion: shape (N,), rival early-speed collision score near runner's draw
-        """
+    def forward_with_cache(self, tokens: np.ndarray) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
         n = tokens.shape[0]
         if n <= 1:
-            return np.zeros(n, dtype=np.float64), np.zeros(n, dtype=np.float64)
+            z = np.zeros(n, dtype=np.float64)
+            return z, z.copy(), {}
 
         eye_mask = np.eye(n, dtype=np.float64) * (-1e9)
-        head_outs = []
-        early_cong = np.zeros(n, dtype=np.float64)
         inv_sqrt_dk = 1.0 / math.sqrt(self.d_k)
+        qs, ks, vs, attns, ctxs = [], [], [], [], []
+        early_cong = np.zeros(n, dtype=np.float64)
 
         for h in range(self.n_heads):
             q = tokens @ self.Wq[h]
@@ -377,31 +434,81 @@ class SetCrossHorseAttention:
             attn = np.exp(np.clip(scores, -30.0, 30.0))
             attn = attn / np.maximum(1e-12, np.sum(attn, axis=1, keepdims=True))
             ctx = attn @ v
-            head_outs.append(ctx)
+            qs.append(q); ks.append(k); vs.append(v); attns.append(attn); ctxs.append(ctx)
             if h == 0:
-                # Aggregate peer early-speed pressure felt by each runner weighted by attention
                 early_cong = np.clip(attn @ tokens[:, 0], -2.5, 2.5)
 
-        concat_ctx = np.concatenate(head_outs, axis=1)  # (N, 8)
-        # Residual gated projection stabilized with tanh
-        raw_s = self.scale * np.tanh(concat_ctx @ self.w_out)
-        # Zero-mean per race so Set Attention only captures relative tactical interactions
-        raw_s = raw_s - float(np.mean(raw_s))
-        return raw_s, early_cong
+        concat_ctx = np.concatenate(ctxs, axis=1)  # (N, 8)
+        z = concat_ctx @ self.w_out
+        t = np.tanh(z)
+        s_raw = self.scale * t
+        s_attn = s_raw - float(np.mean(s_raw))
+        cache = {
+            "tokens": tokens,
+            "qs": qs,
+            "ks": ks,
+            "vs": vs,
+            "attns": attns,
+            "concat_ctx": concat_ctx,
+            "t": t,
+        }
+        return s_attn, early_cong, cache
+
+    def forward(self, tokens: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        s_attn, early_cong, _ = self.forward_with_cache(tokens)
+        return s_attn, early_cong
+
+    def backward_from_d_s_attn(self, d_s_attn: np.ndarray, cache: Dict[str, Any]) -> np.ndarray:
+        """Exact analytical gradient wrt parameter vector from upstream loss gradient dL/d(s_attn)."""
+        if not cache:
+            return np.zeros_like(self.get_param_vector())
+        tokens = cache["tokens"]
+        n = tokens.shape[0]
+        inv_sqrt_dk = 1.0 / math.sqrt(self.d_k)
+        t = cache["t"]
+        concat_ctx = cache["concat_ctx"]
+
+        d_s_raw = d_s_attn - float(np.mean(d_s_attn))
+        d_scale = float(np.sum(d_s_raw * t))
+        d_z = d_s_raw * self.scale * (1.0 - t * t)
+        d_w_out = concat_ctx.T @ d_z
+        d_concat = np.outer(d_z, self.w_out)  # (N, 8)
+
+        grad_parts = []
+        off_eye = 1.0 - np.eye(n, dtype=np.float64)
+        for h in range(self.n_heads):
+            d_ctx = d_concat[:, h * self.d_k : (h + 1) * self.d_k]
+            attn = cache["attns"][h]
+            q = cache["qs"][h]
+            k = cache["ks"][h]
+            v = cache["vs"][h]
+
+            d_v = attn.T @ d_ctx
+            d_wv = tokens.T @ d_v
+
+            d_attn = d_ctx @ v.T
+            # Row-wise softmax Jacobian: attn * (d_attn - sum_j(attn * d_attn))
+            dot_row = np.sum(attn * d_attn, axis=1, keepdims=True)
+            d_scores = attn * (d_attn - dot_row) * inv_sqrt_dk * off_eye
+
+            d_q = d_scores @ k
+            d_k = d_scores.T @ q
+            d_wq = tokens.T @ d_q
+            d_wk = tokens.T @ d_k
+            grad_parts.extend([d_wq.ravel(), d_wk.ravel(), d_wv.ravel()])
+
+        grad_parts.append(d_w_out.ravel())
+        grad_parts.append(np.array([d_scale], dtype=np.float64))
+        return np.concatenate(grad_parts)
 
 
 # ---------------------------------------------------------------------------
-# 3. Listwise Plackett-Luce GBDT (Pure-NumPy Market-Residual Booster)
+# 3. Listwise Plackett-Luce GBDT (Pure-NumPy Stage-1 Fundamental Tree Booster)
 # ---------------------------------------------------------------------------
 class PlackettLuceGBDT:
-    """
-    Gradient Boosted Decision Trees minimizing exact Listwise Plackett-Luce
-    Negative Log-Likelihood over race finishing orders around a market log-odds baseline.
-    """
-
     def __init__(self, model_dict: Optional[Dict[str, Any]] = None) -> None:
-        self.beta_mkt: float = 1.0
-        self.learning_rate: float = 0.06
+        self.beta_mkt: float = 0.0
+        self.learning_rate: float = 0.08
         self.trees: List[Dict[str, Any]] = []
         if model_dict:
             self.load_dict(model_dict)
@@ -414,8 +521,8 @@ class PlackettLuceGBDT:
         }
 
     def load_dict(self, d: Dict[str, Any]) -> None:
-        self.beta_mkt = float(d.get("beta_mkt", 1.0))
-        self.learning_rate = float(d.get("learning_rate", 0.06))
+        self.beta_mkt = float(d.get("beta_mkt", 0.0))
+        self.learning_rate = float(d.get("learning_rate", 0.08))
         self.trees = list(d.get("trees") or [])
 
     @staticmethod
@@ -469,7 +576,7 @@ class PlackettLuceGBDT:
         for f in range(n_feats):
             col = x[:, f]
             uniq_thresh = np.unique(np.quantile(col, qs))
-            if uniq_thresh.size == 0:
+            if uniq_thresh.size <= 1:
                 continue
             for thr in uniq_thresh:
                 left_mask = col <= thr
@@ -501,12 +608,8 @@ class PlackettLuceGBDT:
     def plackett_luce_grad_hess(
         logits_race: np.ndarray,
         ordered_indices: np.ndarray,
-        top_k: int = 4,
+        top_k: int = 3,
     ) -> Tuple[float, np.ndarray, np.ndarray]:
-        """
-        Computes exact Listwise Plackett-Luce NLL, first gradient g, and positive diagonal hessian h
-        for a single race given logits_race (N,) and ordered_indices (0..N-1 sorted 1st->last).
-        """
         n = logits_race.shape[0]
         g = np.zeros(n, dtype=np.float64)
         h = np.zeros(n, dtype=np.float64)
@@ -520,9 +623,8 @@ class PlackettLuceGBDT:
             sum_e = float(np.sum(exp_rem))
             probs = exp_rem / max(1e-12, sum_e)
             winner_local = 0
-            loss += -float(s_rem[winner_local] - (m_rem + math.log(max(1e-12, sum_e))))
-            # Upweight 1st place (1.0), then Top-2/3/4 decaying weights (0.45, 0.25, 0.12)
-            step_w = 1.0 if k == 0 else (0.45 if k == 1 else (0.25 if k == 2 else 0.12))
+            step_w = 1.0 if k == 0 else (0.45 if k == 1 else 0.25)
+            loss += step_w * (-float(s_rem[winner_local] - (m_rem + math.log(max(1e-12, sum_e)))))
             g_rem = step_w * probs
             g_rem[winner_local] -= step_w
             h_rem = step_w * np.maximum(1e-6, probs * (1.0 - probs))
@@ -534,7 +636,7 @@ class PlackettLuceGBDT:
         self,
         train_races: List[Tuple[np.ndarray, np.ndarray, np.ndarray]],
         val_races: Optional[List[Tuple[np.ndarray, np.ndarray, np.ndarray]]] = None,
-        n_trees: int = 55,
+        n_trees: int = 75,
         max_depth: int = 3,
         learning_rate: float = 0.08,
         l2_reg: float = 25.0,
@@ -543,11 +645,6 @@ class PlackettLuceGBDT:
         beta_mkt: float = 0.0,
         seed: int = 42,
     ) -> Dict[str, Any]:
-        """
-        Each race tuple is (X_race (N, D), base_log_probs (N,), ordered_idx_1st_to_last (N,)).
-        When beta_mkt == 0.0, trains a pure Stage-1 Fundamental Listwise Plackett-Luce GBDT!
-        Uses early stopping on val_races Win Log-Loss if provided.
-        """
         rng = np.random.default_rng(seed)
         self.beta_mkt = float(beta_mkt)
         self.learning_rate = float(learning_rate)
@@ -604,7 +701,7 @@ class PlackettLuceGBDT:
                 if v_ll < best_val_ll - 1e-5:
                     best_val_ll = v_ll
                     best_n_trees = t_idx + 1
-                elif (t_idx + 1) - best_n_trees >= 10:
+                elif (t_idx + 1) - best_n_trees >= 12:
                     break
 
         if val_races and 0 < best_n_trees < len(self.trees):
@@ -618,7 +715,7 @@ class PlackettLuceGBDT:
 
 
 # ---------------------------------------------------------------------------
-# 4. Heteroscedastic Latent Performance + 10,000-Trial Vectorized Monte Carlo
+# 4. Common Pace-Factor Correlated + Antithetic 20,000-Trial Monte Carlo
 # ---------------------------------------------------------------------------
 def run_heteroscedastic_monte_carlo(
     race_id: str,
@@ -626,21 +723,15 @@ def run_heteroscedastic_monte_carlo(
     win_probs: List[float],
     sigmas: List[float],
     skews: Optional[List[float]] = None,
-    n_sims: int = 10000,
+    pace_loadings: Optional[List[float]] = None,
+    n_sims: int = 20000,
     place_pays_three: bool = True,
 ) -> Dict[str, Any]:
     """
-    Replaces Discounted Harville with 10,000-trial vectorized Heteroscedastic Gumbel
-    Latent Performance simulations calibrated cleanly to match win_probs.
-
-    Returns exact simulated probabilities:
-      place_probs: Dict[int, float]
-      qin_probs:   Dict[str, float]   ("h1-h2" where h1 < h2)
-      qpl_probs:   Dict[str, float]   ("h1-h2" where h1 < h2)
-      fct_probs:   Dict[str, float]   ("h1>h2")
-      tri_probs:   Dict[str, float]   ("a-b-c" sorted ascending)
-      second_probs: List[float]
-      third_probs:  List[float]
+    Heteroscedastic Common-Pace-Factor Latent Performance Monte Carlo using exact
+    Antithetic Variates (half_sims + half_sims mirror):
+      Y_{m,i} = mu_lat[i] + pace_loadings[i] * Z_pace[m] + noise[m,i]
+    Simulates joint pace collapses / closer sweeps across Place, QIN, QPL, FCT, TRI, 3T.
     """
     n = len(horse_nos)
     if n < 2:
@@ -657,84 +748,89 @@ def run_heteroscedastic_monte_carlo(
     p_target = np.clip(np.asarray(win_probs, dtype=np.float64), 1e-5, 0.99)
     p_target /= float(np.sum(p_target))
 
-    # Map relative volatility sigma in [0.75, 1.32] (Grinders ~ 0.85, Volatile Closers ~ 1.18)
     scale = np.clip(np.asarray(sigmas, dtype=np.float64), 0.72, 1.38)
     sk_arr = np.clip(np.asarray(skews, dtype=np.float64), -0.35, 0.45) if skews else np.zeros(n, dtype=np.float64)
+    lam_arr = np.clip(np.asarray(pace_loadings, dtype=np.float64), -0.55, 0.55) if pace_loadings else np.zeros(n, dtype=np.float64)
 
-    # Deterministic per-race seed so API refreshes give identical repeatable probabilities
     digest = hashlib.md5(race_id.encode("utf-8")).digest()
     seed = int.from_bytes(digest[:8], "little")
     rng = np.random.default_rng(seed)
 
-    # Draw standard Gumbel(0, 1) + zero-mean skewed Student/Normal heteroscedastic shock: (n_sims, n)
-    u_g = np.clip(rng.random((n_sims, n)), 1e-9, 1.0 - 1e-9)
-    gumbel_eps = -np.log(-np.log(u_g))
-    # Right-skewed log-normal zero-mean shock for volatile late-closing boom-or-bust runners
-    z_norm = rng.standard_normal((n_sims, n))
+    half_n = max(1000, n_sims // 2)
+    eff_sims = half_n * 2
+
+    # Antithetic Uniform draws for Gumbel + Antithetic Normal draws for skew & common pace factor Z_pace
+    u_half = np.clip(rng.random((half_n, n)), 1e-8, 1.0 - 1e-8)
+    u_full = np.vstack([u_half, 1.0 - u_half])
+    gumbel_eps = -np.log(-np.log(u_full))
+
+    z_half = rng.standard_normal((half_n, n))
+    z_norm = np.vstack([z_half, -z_half])
     skew_shock = np.where(z_norm > 0, z_norm * (1.0 + sk_arr), z_norm * (1.0 - 0.35 * np.maximum(0.0, sk_arr)))
     skew_shock = skew_shock - np.mean(skew_shock, axis=0, keepdims=True)
-    # Mix 78% scaled Gumbel + 22% heteroscedastic skew noise
-    noise = (0.78 * gumbel_eps + 0.22 * skew_shock) * scale[None, :]
 
-    # Fixed-point calibrate location mu so simulated P(1st == i) == p_target[i]
+    zp_half = rng.standard_normal((half_n, 1))
+    z_pace = np.vstack([zp_half, -zp_half])  # (eff_sims, 1) common race tempo shock
+
+    noise = (0.76 * gumbel_eps + 0.24 * skew_shock) * scale[None, :] + (z_pace @ lam_arr[None, :])
+
+    # Fixed-point calibration so simulated marginal P(1st == i) == win_probs[i]
     mu = np.log(p_target)
-    for _ in range(4):
+    for _ in range(5):
         scores = mu[None, :] + noise
         winners = np.argmax(scores, axis=1)
         counts = np.bincount(winners, minlength=n).astype(np.float64)
-        sim_p1 = np.clip(counts / float(n_sims), 0.5 / n_sims, 0.99)
-        mu += 0.75 * (np.log(p_target) - np.log(sim_p1))
+        sim_p1 = np.clip(counts / float(eff_sims), 0.5 / eff_sims, 0.99)
+        mu += 0.72 * (np.log(p_target) - np.log(sim_p1))
         mu -= float(np.mean(mu))
 
     scores = mu[None, :] + noise
     k_top = min(3, n)
-    # Get Top-3 ordered indices cleanly for all 10,000 simulations in <1ms
     top_k_part = np.argpartition(scores, -k_top, axis=1)[:, -k_top:]
     top_k_scores = np.take_along_axis(scores, top_k_part, axis=1)
     order_within = np.argsort(-top_k_scores, axis=1)
-    top_ordered = np.take_along_axis(top_k_part, order_within, axis=1)  # shape (n_sims, k_top)
+    top_ordered = np.take_along_axis(top_k_part, order_within, axis=1)
 
     c1 = top_ordered[:, 0]
     c2 = top_ordered[:, 1]
     c3 = top_ordered[:, 2] if k_top >= 3 else None
 
-    second_counts = np.bincount(c2, minlength=n).astype(np.float64) / float(n_sims)
+    first_counts = np.bincount(c1, minlength=n).astype(np.float64) / float(eff_sims)
+    second_counts = np.bincount(c2, minlength=n).astype(np.float64) / float(eff_sims)
     third_counts = (
-        np.bincount(c3, minlength=n).astype(np.float64) / float(n_sims)
+        np.bincount(c3, minlength=n).astype(np.float64) / float(eff_sims)
         if c3 is not None
         else np.zeros(n, dtype=np.float64)
     )
 
-    first_counts = np.bincount(c1, minlength=n).astype(np.float64) / float(n_sims)
     place_probs: Dict[int, float] = {}
     for idx, h_no in enumerate(horse_nos):
         p_pl = float(first_counts[idx] + second_counts[idx] + (third_counts[idx] if (place_pays_three and k_top >= 3) else 0.0))
         place_probs[h_no] = min(0.97, max(0.002, p_pl))
 
-    # Ordered Forecast FCT: encoded pair key c1 * n + c2
     fct_codes = c1 * n + c2
     fct_binc = np.bincount(fct_codes, minlength=n * n)
     fct_probs: Dict[str, float] = {}
     qin_probs: Dict[str, float] = {}
+    inv_n = 1.0 / float(eff_sims)
     for i in range(n):
         hi = horse_nos[i]
         for j in range(n):
             if i == j:
                 continue
             hj = horse_nos[j]
-            p_ij = float(fct_binc[i * n + j]) / float(n_sims)
+            p_ij = float(fct_binc[i * n + j]) * inv_n
             if p_ij > 0.0:
                 fct_probs[f"{hi}>{hj}"] = p_ij
             if i < j:
                 a_h, b_h = (hi, hj) if hi < hj else (hj, hi)
-                p_q = (float(fct_binc[i * n + j]) + float(fct_binc[j * n + i])) / float(n_sims)
+                p_q = (float(fct_binc[i * n + j]) + float(fct_binc[j * n + i])) * inv_n
                 if p_q > 0.0:
                     qin_probs[f"{a_h}-{b_h}"] = p_q
 
     qpl_probs: Dict[str, float] = {}
     tri_probs: Dict[str, float] = {}
     if place_pays_three and c3 is not None:
-        # Three ordered pairs in top-3 unordered set: (c1, c2), (c1, c3), (c2, c3)
         p12 = np.minimum(c1, c2) * n + np.maximum(c1, c2)
         p13 = np.minimum(c1, c3) * n + np.maximum(c1, c3)
         p23 = np.minimum(c2, c3) * n + np.maximum(c2, c3)
@@ -747,15 +843,13 @@ def run_heteroscedastic_monte_carlo(
             for j in range(i + 1, n):
                 hi, hj = horse_nos[i], horse_nos[j]
                 a_h, b_h = (hi, hj) if hi < hj else (hj, hi)
-                pq = float(qpl_binc[i * n + j]) / float(n_sims)
+                pq = float(qpl_binc[i * n + j]) * inv_n
                 if pq > 0.0:
                     qpl_probs[f"{a_h}-{b_h}"] = min(0.95, pq)
 
-        # Unordered Trio (sorted horse numbers a-b-c): encode sorted index triplet (i<j<k)
         s_tri = np.sort(top_ordered, axis=1)
         tri_codes = (s_tri[:, 0] * n + s_tri[:, 1]) * n + s_tri[:, 2]
         uniq_codes, uniq_cnts = np.unique(tri_codes, return_counts=True)
-        inv_n = 1.0 / float(n_sims)
         for code, cnt in zip(uniq_codes.tolist(), uniq_cnts.tolist()):
             k_i = code % n
             tmp = code // n
