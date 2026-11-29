@@ -999,6 +999,8 @@
         const logTag =
           l.msg_type === "TRIPLE_TRIO_LOCK" || l.msg_type === "TRIPLE_TRIO_STRATEGY"
             ? `🎰 三T (頭關第 ${l.race_no} 場)`
+            : l.msg_type === "POST_RACE_REPORT"
+            ? `🏁 第 ${l.race_no} 場 結算結果`
             : `第 ${l.race_no} 場`;
         return `
           <div class="pos-card">

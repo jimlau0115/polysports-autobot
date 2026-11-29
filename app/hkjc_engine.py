@@ -3879,6 +3879,14 @@ class HkjcQuantEngine:
             ).fetchone()
             return bool(row)
 
+    def _has_post_race_result_push(self, race_id: str) -> bool:
+        with self.db._connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM hkjc_telegram_logs WHERE race_id = ? AND msg_type = 'POST_RACE_REPORT' AND status IN ('SENT', 'QUEUED_PREVIEW') LIMIT 1",
+                (race_id,),
+            ).fetchone()
+            return bool(row)
+
     def _has_triple_trio_push(self, pool_id: str) -> bool:
         with self.db._connect() as conn:
             row = conn.execute(
@@ -4570,22 +4578,162 @@ class HkjcQuantEngine:
 
         return "\n".join(lines)
 
+    def format_post_race_result_telegram_message(self, settle_result: Dict[str, Any]) -> str:
+        sr = settle_result["settled_race"]
+        settled_bets = settle_result.get("settled_bets") or []
+        comp = sr.get("comparison") or {}
+        divs = sr.get("dividends") or {}
+        full_order = sr.get("full_order") or []
+        race_id = sr["race_id"]
+        race_no = int(sr["race_no"])
+        race_name = sr.get("race_name", f"第 {race_no} 場")
+        m_date = self.meeting_info.get("date", "")
+
+        pool_label_map = {
+            "WIN": "獨贏",
+            "PLACE": "位置",
+            "QUINELLA": "連贏",
+            "PLACE_QUINELLA": "位置Q",
+            "FORECAST": "二重彩",
+            "TRIO": "單T",
+        }
+
+        w_fo = full_order[0] if len(full_order) > 0 else {}
+        s_fo = full_order[1] if len(full_order) > 1 else {}
+        t_fo = full_order[2] if len(full_order) > 2 else {}
+        w_div = float((divs.get("WIN") or {}).get("dividend_per_10") or 0.0)
+        q_comb = str((divs.get("QUINELLA") or {}).get("combination") or "-")
+        q_div = float((divs.get("QUINELLA") or {}).get("dividend_per_10") or 0.0)
+        tri_comb = str((divs.get("TRIO") or {}).get("combination") or "-")
+        tri_div = float((divs.get("TRIO") or {}).get("dividend_per_10") or 0.0)
+
+        lines = [
+            f"🏁 {m_date}｜第 {race_no} 場｜{race_name} 投注策略結果",
+            f"🥇 冠軍：#{sr['winner_no']} {w_fo.get('horse_name_ch', '')} ({w_fo.get('market_win_odds', '-')}x｜獨贏派彩 HK${w_div:,.1f})",
+            f"🥈 亞軍：#{sr['second_no']} {s_fo.get('horse_name_ch', '')} · 🥉 季軍：#{sr['third_no']} {t_fo.get('horse_name_ch', '')}",
+            f"💸 彩池派彩：連贏({q_comb}) HK${q_div:,.1f}｜單T({tri_comb}) HK${tri_div:,.1f}",
+            "",
+            "🧾 本場投注策略結算：",
+        ]
+
+        race_staked = 0.0
+        race_pnl = 0.0
+        won_cnt = 0
+        active_cnt = 0
+        if settled_bets:
+            for b in settled_bets:
+                p_name = pool_label_map.get(b["pool_type"], b["pool_type"])
+                clean_sel = str(b.get("selection_label", "")).split(" (")[0].strip()
+                st_status = b.get("status", "LOST")
+                stake = float(b.get("stake_hkd") or 0.0)
+                payout = float(b.get("payout_hkd") or 0.0)
+                net_pnl = float(b.get("net_pnl_hkd") or 0.0)
+                if st_status == "REFUNDED":
+                    lines.append(f"• 🔄 {p_name}：{clean_sel} — 退出馬退還本金 HK${stake:,.0f}")
+                elif st_status == "WON":
+                    active_cnt += 1
+                    won_cnt += 1
+                    race_staked += stake
+                    race_pnl += net_pnl
+                    lines.append(
+                        f"• ✅ {p_name}：{clean_sel} — 注碼 HK${stake:,.0f} → 派彩 HK${payout:,.0f} (+HK${net_pnl:,.0f})"
+                    )
+                else:
+                    active_cnt += 1
+                    race_staked += stake
+                    race_pnl += net_pnl
+                    lines.append(
+                        f"• ❌ {p_name}：{clean_sel} — 注碼 HK${stake:,.0f} → 未中 (-HK${abs(net_pnl):,.0f})"
+                    )
+        else:
+            lines.append("• 本場無達標正期望值注項（觀望 · 下注 HK$0）")
+
+        race_roi = (race_pnl / race_staked * 100.0) if race_staked > 0 else 0.0
+
+        cfg = self.get_config()
+        initial_bk = float(cfg.get("initial_bankroll_hkd", 100000.0))
+        with self.db._connect() as conn:
+            day_agg = conn.execute(
+                """
+                SELECT
+                    COALESCE(SUM(CASE WHEN status IN ('WON', 'LOST') THEN stake_hkd ELSE 0.0 END), 0.0) AS day_stake,
+                    COALESCE(SUM(CASE WHEN status IN ('WON', 'LOST') THEN net_pnl_hkd ELSE 0.0 END), 0.0) AS day_pnl,
+                    COALESCE(SUM(CASE WHEN status = 'WON' THEN 1 ELSE 0 END), 0) AS day_won,
+                    COALESCE(SUM(CASE WHEN status IN ('WON', 'LOST') THEN 1 ELSE 0 END), 0) AS day_tot
+                FROM hkjc_paper_bets
+                WHERE race_id LIKE ?
+                """,
+                (f"HKJC-{m_date}-%",),
+            ).fetchone()
+            all_agg = conn.execute(
+                "SELECT COALESCE(SUM(CASE WHEN status IN ('WON', 'LOST') THEN net_pnl_hkd ELSE 0.0 END), 0.0) AS total_pnl FROM hkjc_paper_bets"
+            ).fetchone()
+
+        day_stake = float(day_agg["day_stake"] or 0.0)
+        day_pnl = float(day_agg["day_pnl"] or 0.0)
+        day_won = int(day_agg["day_won"] or 0)
+        day_tot = int(day_agg["day_tot"] or 0)
+        day_roi = (day_pnl / day_stake * 100.0) if day_stake > 0 else 0.0
+        equity_hkd = initial_bk + float(all_agg["total_pnl"] or 0.0)
+
+        lines.append("")
+        if active_cnt > 0:
+            lines.append(
+                f"📊 本場小計：{won_cnt}/{active_cnt} 注命中｜投入 HK${race_staked:,.0f}｜淨損益 HK${race_pnl:+,.0f} (ROI {race_roi:+.1f}%)"
+            )
+        lines.append(
+            f"💰 今日累計：{day_won}/{day_tot} 勝｜今日損益 HK${day_pnl:+,.0f} (ROI {day_roi:+.1f}%)｜帳戶淨值 HK${equity_hkd:,.0f}"
+        )
+
+        # Include Triple Trio leg progress when settled race is part of 3T
+        if self.triple_trio and race_no in (self.triple_trio.get("leg_races") or []):
+            idx_leg = self.triple_trio["leg_races"].index(race_no)
+            lo = (self.triple_trio.get("leg_outcomes") or [])[idx_leg] if idx_leg < len(self.triple_trio.get("leg_outcomes") or []) else None
+            if lo and lo.get("finished"):
+                c_ok = "✅ 中" if lo.get("core_hit") else "❌ 未中"
+                b_ok = "✅ 中" if lo.get("balanced_hit") else "❌ 未中"
+                lines.append(f"🎰 三T 第 {idx_leg + 1} 關進度：實果({lo['top3_key']})｜重心 {c_ok}｜穩健 {b_ok}")
+            if idx_leg == 2 and self.triple_trio.get("status_label"):
+                lines.append(f"🏆 三T總結：{self.triple_trio['status_label']}")
+
+        old_v = comp.get("old_version", "-")
+        new_v = comp.get("new_version", "-")
+        w_rank2 = comp.get("winner_rank_benter2", "-")
+        lines.append(f"🧬 模型自進化：v{old_v} → v{new_v}（頭馬於 Benter 2.0 排第 {w_rank2} 位）")
+
+        return "\n".join(lines)
+
     async def auto_push_after_settlement(self, settle_result: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         tg_cfg = self.get_telegram_config(mask_token=True)
         if not tg_cfg.get("enabled", True):
             return None
+
+        post_res = None
+        sr = (settle_result or {}).get("settled_race") or {}
+        settled_race_id = sr.get("race_id", "")
+        settled_race_no = int(sr.get("race_no") or 0)
+        if settled_race_id and tg_cfg.get("auto_push_post_race", True):
+            if not self._has_post_race_result_push(settled_race_id):
+                post_text = self.format_post_race_result_telegram_message(settle_result)
+                post_res = await self.send_telegram_message(
+                    text=post_text,
+                    race_id=settled_race_id,
+                    race_no=settled_race_no,
+                    msg_type="POST_RACE_REPORT",
+                )
+
         next_open = next((r for r in self.races if r["status"] != "SETTLED"), None)
         if not next_open:
-            return None
+            return post_res
         has_res = any(ru.get("_actual_final_pos") == 1 for ru in next_open["runners"])
         mins = _compute_minutes_to_post(next_open.get("post_time_iso", ""))
         late_win_mins = float(self.get_config().get("late_betting_window_minutes", 5.0))
         # For live upcoming races, wait until the 1–5 minute pre-post window rather than pushing 25–30m early!
         if not has_res:
             if not next_open.get("has_live_odds") or mins is None or mins > late_win_mins or mins < 0.0:
-                return None
+                return post_res
             if self._has_final_locked_push(next_open["race_id"]):
-                return None
+                return post_res
             self._place_auto_bets_for_single_race(next_open, self.get_config())
             msg_text = self.format_race_strategy_telegram_message(next_open)
             return await self.send_telegram_message(
@@ -4594,13 +4742,7 @@ class HkjcQuantEngine:
                 race_no=int(next_open.get("race_no") or 0),
                 msg_type="PRE_RACE_FINAL_LOCK",
             )
-        msg_text = self.format_race_strategy_telegram_message(next_open)
-        return await self.send_telegram_message(
-            text=msg_text,
-            race_id=next_open.get("race_id", ""),
-            race_no=int(next_open.get("race_no") or 0),
-            msg_type="PRE_RACE_STRATEGY",
-        )
+        return post_res
 
     async def send_telegram_message(
         self, text: str, race_id: str = "", race_no: int = 0, msg_type: str = "PRE_RACE_STRATEGY"
@@ -4747,6 +4889,25 @@ class HkjcQuantEngine:
             )
         if not race:
             raise ValueError("找不到指定賽事")
+
+        if race["status"] == "SETTLED" and race.get("settlement"):
+            with self.db._connect() as conn:
+                r_bets = [
+                    dict(x)
+                    for x in conn.execute(
+                        "SELECT * FROM hkjc_paper_bets WHERE race_id = ? ORDER BY id ASC",
+                        (race["race_id"],),
+                    ).fetchall()
+                ]
+            msg_text = self.format_post_race_result_telegram_message(
+                {"settled_race": race["settlement"], "settled_bets": r_bets}
+            )
+            return await self.send_telegram_message(
+                text=msg_text,
+                race_id=race["race_id"],
+                race_no=race["race_no"],
+                msg_type="POST_RACE_REPORT",
+            )
 
         msg_text = self.format_race_strategy_telegram_message(race)
         return await self.send_telegram_message(
