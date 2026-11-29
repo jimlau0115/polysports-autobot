@@ -1,11 +1,12 @@
 """
-HKJC Quant 3.3 Core Model Architecture (Gu-Benter 3.3 Orthogonal Residual & Portfolio Kelly):
-1. Pure 28-Feature Static/Bayesian PlackettLuceGBDT (masking zeroed live-only features to eliminate Train-Serving Skew)
-   + Decoupled-AdamW SetCrossHorseAttention + OnlineMicrostructureHead (per-race incremental updates on trials/odds/smart-money)
+HKJC Quant 3.6 Core Model Architecture (Gu-Benter 3.6 Orthogonal Residual & Full-Covariance Kelly):
+1. 41-Feature Pure-Fundamental PlackettLuceGBDT (masking zeroed live-only features to eliminate Train-Serving Skew)
+   + Decoupled-AdamW SetCrossHorseAttention + Unified-Scale OnlineMicrostructureHead
+   + Residual Rolling Fine-Tuning Guard (preserves 1,101-race pretrained base with Val early stopping)
 2. 5D Dynamic Bayesian State-Space Rating (mu_base, beta_dist, delta_hv, delta_awt, delta_wet, sigma)
-   + Continuous Penetrometer/Hammer Going Wetness + Daily Track-Variant & Weight Normalized Speed Figures
-3. Dual-Factor (Z_pace + Non-Linear Z_rail) Antithetic 20,000-Trial Monte Carlo
-   + Simultaneous Multi-Pool Log-Growth Portfolio Kelly Optimizer
+   + Distance Jump, Trainer-Switch Flag, Import-Category Prior (PP vs PPG/ISG) & Class-Adjusted Variant Speed Figures
+3. Dual-Factor (Z_pace + Non-Linear Z_rail) Antithetic 20,000-Trial Monte Carlo with separate 2nd/3rd Place Entropy (theta_2, theta_3)
+   + Full-Covariance Damped Newton Multi-Pool Portfolio Kelly Optimizer
 """
 
 from __future__ import annotations
@@ -53,8 +54,12 @@ V3_FEATURE_NAMES: List[str] = [
     "sire_alpha",            # 32: Empirical Bayes Sire aptitude for today's distance/going (esp. newcomers)
     "gear_change",           # 33: First-time / changed gear indicator ('1'/'2' or newly equipped blinker/visor/PC)
     "body_weight_delta_z",   # 34: Pre-race body weight delta vs prior run (lbs / 20.0, clipped [-2.25, +2.25])
-    "day_track_variant",     # 35: Intraday live Track Variant from earlier races today (- fast / + slow sec vs par)
-    "intraday_hot_hand",     # 36: Intraday Jockey/Trainer rolling residual momentum before this race
+    "day_track_variant",     # 35: Surface-isolated intraday Track Variant from earlier races today (- fast / + slow sec vs par)
+    "intraday_hot_hand",     # 36: Intraday Jockey/Trainer market-excess rolling momentum before this race
+    "variant_speed_fig",     # 37: Bayesian context-weighted track-variant & weight normalized speed figure (sec)
+    "dist_jump_norm",        # 38: Distance transition delta from last run ((curr - prev) / 400.0)
+    "trainer_change",        # 39: 1.0 if runner switched stables since last official start else 0.0
+    "import_pp_flag",        # 40: +1.0 for experienced PP import (<3 HK starts), -0.5 for unraced PPG/ISG (<2 starts), 0.0 otherwise
 ]
 
 NUM_V3_FEATURES = len(V3_FEATURE_NAMES)
@@ -260,11 +265,13 @@ class DynamicBayesianStateTracker:
             last_surf = str(h_rec.get("last_surface", surface) or surface)
             last_tr = str(h_rec.get("last_trainer", trainer) or trainer)
             last_rt = float(h_rec.get("last_rating", rating) or rating)
+            dist_jump_norm = max(-2.0, min(2.0, (float(distance_m) - float(last_dist)) / 400.0))
+            trainer_change = 1.0 if (trainer and last_tr and trainer != last_tr) else 0.0
             if abs(distance_m - last_dist) >= 400:
                 var += 0.040
             if is_awt != (1.0 if "全天候" in last_surf else 0.0):
                 var += 0.075
-            if trainer and last_tr and trainer != last_tr:
+            if trainer_change > 0.5:
                 var += 0.040
             if abs(rating - last_rt) >= 5.0:
                 var += 0.025
@@ -275,6 +282,8 @@ class DynamicBayesianStateTracker:
         else:
             dist_term = 0.0
             wet_term = 0.0
+            dist_jump_norm = 0.0
+            trainer_change = 0.0
             if recent_positions:
                 w = [0.76 ** i for i in range(len(recent_positions))]
                 pos_s = sum(wi * ((7.2 - p) / 11.0) for wi, p in zip(w, recent_positions)) / max(1e-6, sum(w))
@@ -369,6 +378,8 @@ class DynamicBayesianStateTracker:
             "first400_par_edge": round(max(-0.90, min(0.90, f400_edge)), 4),
             "ground_loss_edge": round(max(-0.50, min(0.85, g_loss)), 4),
             "variant_speed_fig": round(max(-0.85, min(0.85, var_speed_fig)), 4),
+            "dist_jump_norm": round(dist_jump_norm, 4),
+            "trainer_change": trainer_change,
             "starts_known": starts_known,
         }
 
@@ -926,6 +937,8 @@ class PlackettLuceGBDT:
         subsample: float = 0.85,
         beta_mkt: float = 0.0,
         seed: int = 42,
+        init_train_scores: Optional[List[np.ndarray]] = None,
+        init_val_scores: Optional[List[np.ndarray]] = None,
     ) -> Dict[str, Any]:
         rng = np.random.default_rng(seed)
         self.beta_mkt = float(beta_mkt)
@@ -935,8 +948,14 @@ class PlackettLuceGBDT:
         if not train_races:
             return {"best_trees": 0, "train_win_ll": 0.0, "val_win_ll": 0.0}
 
-        train_scores = [self.beta_mkt * r[1].copy() for r in train_races]
-        val_scores = [self.beta_mkt * r[1].copy() for r in (val_races or [])]
+        if init_train_scores is not None and len(init_train_scores) == len(train_races):
+            train_scores = [self.beta_mkt * r[1].copy() + np.asarray(init_train_scores[i], dtype=np.float64) for i, r in enumerate(train_races)]
+        else:
+            train_scores = [self.beta_mkt * r[1].copy() for r in train_races]
+        if init_val_scores is not None and val_races and len(init_val_scores) == len(val_races):
+            val_scores = [self.beta_mkt * r[1].copy() + np.asarray(init_val_scores[i], dtype=np.float64) for i, r in enumerate(val_races)]
+        else:
+            val_scores = [self.beta_mkt * r[1].copy() for r in (val_races or [])]
 
         best_val_ll = float("inf")
         best_n_trees = 0
@@ -988,10 +1007,13 @@ class PlackettLuceGBDT:
 
         if val_races and 0 < best_n_trees < len(self.trees):
             self.trees = self.trees[:best_n_trees]
+        elif val_races and best_n_trees == 0:
+            self.trees = []
 
+        base_t = init_train_scores if (init_train_scores is not None and len(init_train_scores) == len(train_races)) else [0.0] * len(train_races)
         return {
             "best_trees": len(self.trees),
-            "train_win_ll": round(eval_win_ll(train_races, [self.beta_mkt * r[1] + self.predict_residual(r[0]) for r in train_races]), 5),
+            "train_win_ll": round(eval_win_ll(train_races, [self.beta_mkt * r[1] + base_t[idx_r] + self.predict_residual(r[0]) for idx_r, r in enumerate(train_races)]), 5),
             "val_win_ll": round(best_val_ll, 5) if val_races else 0.0,
         }
 
@@ -1003,10 +1025,11 @@ class OnlineMicrostructureHead:
     """
     Separate online Plackett-Luce linear calibration head operating strictly on
     live-only microstructure & pre-race fitness columns (`trial_edge`, `odds_velocity`, `cross_pool_ratio - 1.0`),
-    updated immediately after every race settles so it learns without Train-Serving Skew.
+    with unified training & serving scale factor so online SGD matches Stage-2 logits.
     """
 
     DEFAULT_WEIGHTS: Tuple[float, float, float] = (0.24, 0.20, 0.22)
+    MICRO_SCALE: float = 0.28
 
     def __init__(self, state_dict: Optional[Dict[str, Any]] = None) -> None:
         self.w = np.array(self.DEFAULT_WEIGHTS, dtype=np.float64)
@@ -1027,6 +1050,10 @@ class OnlineMicrostructureHead:
             self.w = np.clip(np.asarray(raw_w, dtype=np.float64), -0.25, 0.85)
         self.n_updates = int(d.get("n_updates", 0))
 
+    def effective_scale(self) -> float:
+        cold_scale = min(1.0, 0.55 + 0.045 * min(10, self.n_updates))
+        return cold_scale * self.MICRO_SCALE
+
     def extract_matrix(self, X: np.ndarray) -> np.ndarray:
         if X.shape[0] == 0:
             return np.zeros((0, 3), dtype=np.float64)
@@ -1041,9 +1068,7 @@ class OnlineMicrostructureHead:
         if X.shape[0] == 0:
             return np.zeros(0, dtype=np.float64)
         Xm = self.extract_matrix(X)
-        # Attenuate prediction strength during cold-start before online updates accumulate
-        cold_scale = min(1.0, 0.55 + 0.045 * min(10, self.n_updates))
-        raw = (Xm @ self.w) * cold_scale
+        raw = (Xm @ self.w) * self.effective_scale()
         return raw - float(np.mean(raw))
 
     def update_race(
@@ -1051,7 +1076,7 @@ class OnlineMicrostructureHead:
         X: np.ndarray,
         base_logits: np.ndarray,
         ord_idx: np.ndarray,
-        lr: float = 0.045,
+        lr: float = 0.06,
         l2_anchor: float = 0.05,
         has_dead_heat: bool = False,
     ) -> None:
@@ -1060,9 +1085,10 @@ class OnlineMicrostructureHead:
         Xm = self.extract_matrix(X)
         if float(np.sum(np.abs(Xm))) < 1e-6:
             return
-        scores = base_logits + (Xm @ self.w)
+        eff_mult = self.effective_scale()
+        scores = base_logits + (Xm @ self.w) * eff_mult
         _, g_pl, _ = PlackettLuceGBDT.plackett_luce_grad_hess(scores, ord_idx, top_k=3)
-        grad_w = Xm.T @ g_pl
+        grad_w = (Xm.T @ g_pl) * eff_mult
         prior_w = np.array(self.DEFAULT_WEIGHTS, dtype=np.float64)
         w_new = (1.0 - l2_anchor) * (self.w - lr * np.clip(grad_w, -1.0, 1.0)) + l2_anchor * prior_w
         self.w = np.clip(w_new, 0.0, 0.85)
@@ -1083,13 +1109,15 @@ def run_heteroscedastic_monte_carlo(
     n_sims: int = 20000,
     place_pays_three: bool = True,
     return_paths: bool = False,
-    place_temp_damp: float = 0.76,
+    place_temp_damp: Optional[float] = None,
+    place2_temp_damp: float = 0.84,
+    place3_temp_damp: float = 0.74,
 ) -> Dict[str, Any]:
     """
-    Dual-Factor Heteroscedastic Monte Carlo using Antithetic Variates + Lo-Bacon-Shone Placement Entropy:
+    Dual-Factor Heteroscedastic Monte Carlo using Antithetic Variates + Dual Lo-Bacon-Shone Placement Entropy:
       Winner (1st):     argmax_i (mu_lat[i] + noise[m, i])
-      2nd / 3rd Place:  top-2 among remaining horses under (place_temp_damp * mu_lat[i] + noise[m, i])
-    Preserves Z_pace + Z_rail correlation on every path while curing Top-4 QPL/Place/Trio overconfidence!
+      2nd Place:        argmax_{i != c1} (place2_temp_damp * mu_lat[i] + noise[m, i])  [coupled to theta_2]
+      3rd Place:        argmax_{i not in (c1,c2)} (place3_temp_damp * mu_lat[i] + noise[m, i]) [coupled to theta_3]
     """
     n = len(horse_nos)
     if n < 2:
@@ -1150,24 +1178,23 @@ def run_heteroscedastic_monte_carlo(
     scores_win = mu[None, :] + noise
     c1 = np.argmax(scores_win, axis=1)
 
-    p_damp = min(1.0, max(0.55, float(place_temp_damp)))
-    scores_rem = (p_damp * mu)[None, :] + noise
+    p2_damp = min(1.0, max(0.55, float(place_temp_damp if place_temp_damp is not None else place2_temp_damp)))
+    p3_damp = min(1.0, max(0.50, float(place_temp_damp * 0.90 if place_temp_damp is not None else place3_temp_damp)))
     sim_idx = np.arange(eff_sims)
-    scores_rem[sim_idx, c1] = -1e9
 
-    k_rem = min(2, max(1, n - 1))
-    rem_part = np.argpartition(scores_rem, -k_rem, axis=1)[:, -k_rem:]
-    rem_scores = np.take_along_axis(scores_rem, rem_part, axis=1)
-    rem_order = np.argsort(-rem_scores, axis=1)
-    rem_ordered = np.take_along_axis(rem_part, rem_order, axis=1)
+    scores_rem2 = (p2_damp * mu)[None, :] + noise
+    scores_rem2[sim_idx, c1] = -1e9
+    c2 = np.argmax(scores_rem2, axis=1)
 
-    c2 = rem_ordered[:, 0]
-    c3 = rem_ordered[:, 1] if (k_rem >= 2 and n >= 3) else None
-    top_ordered = (
-        np.column_stack([c1, c2, c3])
-        if c3 is not None
-        else np.column_stack([c1, c2])
-    )
+    if n >= 3:
+        scores_rem3 = (p3_damp * mu)[None, :] + noise
+        scores_rem3[sim_idx, c1] = -1e9
+        scores_rem3[sim_idx, c2] = -1e9
+        c3 = np.argmax(scores_rem3, axis=1)
+        top_ordered = np.column_stack([c1, c2, c3])
+    else:
+        c3 = None
+        top_ordered = np.column_stack([c1, c2])
 
     first_counts = np.bincount(c1, minlength=n).astype(np.float64) / float(eff_sims)
     second_counts = np.bincount(c2, minlength=n).astype(np.float64) / float(eff_sims)
@@ -1320,7 +1347,7 @@ def optimize_portfolio_kelly(
             hit = np.zeros(m_sims, dtype=bool)
         R[hit, k] = odds - 1.0
 
-    # Second-order damped Newton Projected Ascent over simulated paths (converges in ~20 steps across 1.5x..40x odds!)
+    # Full-covariance second-order damped Newton Projected Ascent over 20,000 simulated paths
     eff_scale = max(0.10, min(0.65, float(kelly_frac)))
     total_cap_full = min(0.65, (max_race_budget / bankroll) / max(0.10, eff_scale))
     f_caps = np.array(
@@ -1334,13 +1361,18 @@ def optimize_portfolio_kelly(
     if np.sum(f) > total_cap_full and np.sum(f) > 0:
         f *= total_cap_full / float(np.sum(f))
 
-    for it in range(24):
+    eye_ridge = np.eye(k_cnt, dtype=np.float64) * 0.04
+    for it in range(28):
         wealth = np.maximum(0.10, 1.0 + R @ f)
         r_scaled = R / wealth[:, None]
         grad = np.mean(r_scaled, axis=0)
-        hess_diag = np.maximum(0.08, np.mean(r_scaled * r_scaled, axis=0))
-        damp = 0.55 if it < 8 else 0.35
-        f = f + damp * (grad / hess_diag)
+        hess_cov = (r_scaled.T @ r_scaled) / float(m_sims) + eye_ridge
+        try:
+            step = np.linalg.solve(hess_cov, grad)
+        except np.linalg.LinAlgError:
+            step = grad / np.maximum(0.08, np.diag(hess_cov))
+        damp = 0.50 if it < 10 else 0.30
+        f = f + damp * step
         f = np.clip(f, 0.0, f_caps)
         s_f = float(np.sum(f))
         if s_f > total_cap_full and s_f > 0:
