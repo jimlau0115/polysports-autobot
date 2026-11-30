@@ -42,6 +42,44 @@
     }
   }
 
+  function fmtEvPct(val) {
+    const n = Number(val ?? 0);
+    const sign = n >= 0 ? "+" : "";
+    return {
+      text: `${sign}${n}%`,
+      cls: n >= 0 ? "pnl-pos" : "pnl-neg",
+    };
+  }
+
+  function buildDividendBadgesHtml(divs) {
+    if (!divs) return "";
+    const winMap = divs.WIN_MAP && Object.keys(divs.WIN_MAP).length > 1 ? divs.WIN_MAP : null;
+    const winBadges = winMap
+      ? Object.entries(winMap).map(
+          ([k, v]) => `<span class="badge badge-cream mono-num">獨贏 #${escapeHtml(k)}: HK$${v}</span>`
+        )
+      : divs.WIN
+      ? [`<span class="badge badge-cream mono-num">獨贏 #${escapeHtml(divs.WIN.horse_no)}: HK$${divs.WIN.dividend_per_10}</span>`]
+      : [];
+    const placeBadges = Object.entries(divs.PLACE || {})
+      .sort((a, b) => Number(a[0]) - Number(b[0]))
+      .map(
+        ([k, v]) => `<span class="badge badge-cream mono-num">位置 #${escapeHtml(k)}: HK$${v}</span>`
+      );
+    return [
+      ...winBadges,
+      ...placeBadges,
+      divs.QUINELLA ? `<span class="badge badge-cream mono-num">連贏 (${escapeHtml(divs.QUINELLA.combination)}): HK$${divs.QUINELLA.dividend_per_10}</span>` : "",
+      divs.FORECAST ? `<span class="badge badge-cream mono-num">二重彩 (${escapeHtml(divs.FORECAST.combination)}): HK$${divs.FORECAST.dividend_per_10}</span>` : "",
+      divs.TRIO ? `<span class="badge badge-cream mono-num">單T (${escapeHtml(divs.TRIO.combination)}): HK$${divs.TRIO.dividend_per_10}</span>` : "",
+      ...Object.entries(divs.PLACE_QUINELLA || {}).map(
+        ([k, v]) => `<span class="badge badge-cream mono-num">位置Q (${escapeHtml(k)}): HK$${v}</span>`
+      ),
+    ]
+      .filter(Boolean)
+      .join("");
+  }
+
   function updateHktClock() {
     const el = $("header-hkt-clock");
     if (!el) return;
@@ -197,7 +235,7 @@
       $("hkjc-main-meeting-meta").textContent = `馬會實時數據同步 (${fmtTimeHkt(sync.last_sync_at)} HKT)${penTxt}`;
     }
     if ($("hkjc-version-pill")) {
-      $("hkjc-version-pill").textContent = `模型 v${mState.version || "3.0.0"}`;
+      $("hkjc-version-pill").textContent = `模型 v${mState.version || "3.7.0"}`;
     }
     if ($("hkjc-main-turnover-pill")) {
       $("hkjc-main-turnover-pill").textContent = invText;
@@ -233,9 +271,9 @@
     // 2. Three Main Bento KPIs (模擬投注額 / 盈虧 / 預測優勢)
     const eqInput = $("hkjc-kpi-equity-input");
     if (eqInput && !bankrollInputDirty && document.activeElement !== eqInput) {
-      eqInput.value = Math.round(Number(port.equity_hkd || 100000)).toLocaleString("en-US");
+      eqInput.value = Math.round(Number(port.equity_hkd ?? 100000)).toLocaleString("en-US");
     }
-    if ($("hkjc-kpi-cash")) $("hkjc-kpi-cash").textContent = fmtHkd(port.cash_hkd || 100000);
+    if ($("hkjc-kpi-cash")) $("hkjc-kpi-cash").textContent = fmtHkd(port.cash_hkd ?? 100000);
     if ($("hkjc-kpi-open-stake")) $("hkjc-kpi-open-stake").textContent = fmtHkd(port.open_stake_hkd || 0);
 
     const pnl = Number(port.realized_pnl_hkd || 0);
@@ -287,9 +325,9 @@
         const impNum = Number(ll1) > 0 ? ((Number(ll1) - Number(ll2)) / Number(ll1)) * 100 : 0;
         const impTag = impNum >= 0 ? `優化 +${impNum.toFixed(1)}%` : `差值 ${impNum.toFixed(1)}%`;
         $("hkjc-kpi-logloss-sub").innerHTML =
-          `對數損失：<strong class="mono-num ${impNum >= 0 ? "pnl-pos" : "pnl-neg"}">3.0版 ${ll2}</strong> vs 1.0版 ${ll1} (${impTag})`;
+          `對數損失：<strong class="mono-num ${impNum >= 0 ? "pnl-pos" : "pnl-neg"}">3.7版 ${ll2}</strong> vs 1.0版 ${ll1} (${impTag})`;
       } else {
-        $("hkjc-kpi-logloss-sub").textContent = "每場完賽後自動對比 Benter 3.0 與 1.0 對數損失";
+        $("hkjc-kpi-logloss-sub").textContent = "每場完賽後自動對比 Benter 3.7 與 1.0 對數損失";
       }
     }
 
@@ -463,6 +501,7 @@
           cardCls = "rec-item-card";
           statusBadge = `<span class="badge badge-cream">退還本金</span>`;
         }
+        const betEv = fmtEvPct(b.expected_value_pct);
         return `
           <article class="${cardCls}">
             <div class="rec-item-top">
@@ -481,7 +520,7 @@
             <div class="rec-metrics-strip mono-num">
               <span>模型勝/中率 <strong>${(Number(b.benter2_prob) * 100).toFixed(1)}%</strong></span>
               <span>即時賠率 <strong>${b.market_odds}x</strong></span>
-              <span>期望值 <strong class="pnl-pos">+${b.expected_value_pct}%</strong></span>
+              <span>期望值 <strong class="${betEv.cls}">${betEv.text}</strong></span>
             </div>
             ${b.rationale ? `<p class="rec-rationale">${escapeHtml(b.rationale)}</p>` : ""}
           </article>
@@ -506,8 +545,9 @@
           ? exMatch.market_odds
           : null;
         const rationale = rMatch
-          ? (rMatch.key_signals || []).join(" ＋ ") || "Benter 3.0 正期望值凱利優選"
+          ? (rMatch.key_signals || []).join(" ＋ ") || "Benter 3.7 正期望值凱利優選"
           : exMatch?.rationale || "20,000 次蒙地卡羅組合凱利優選";
+        const itemEv = fmtEvPct(item.ev_pct);
 
         return `
           <article class="rec-item-card">
@@ -527,7 +567,7 @@
             <div class="rec-metrics-strip mono-num">
               ${probPct ? `<span>模型機率 <strong>${probPct}%</strong></span>` : ""}
               ${oddsVal ? `<span>馬會賠率 <strong>${oddsVal}x</strong></span>` : ""}
-              <span>期望值 <strong class="pnl-pos">+${item.ev_pct}%</strong></span>
+              <span>期望值 <strong class="${itemEv.cls}">${itemEv.text}</strong></span>
               <button
                 type="button"
                 class="btn btn-cream btn-sm hkjc-bet-btn"
@@ -575,7 +615,7 @@
           </div>
           <div class="mono-num text-muted" style="font-size:12px;text-align:right;">
             <div>頭馬模型排名：<strong>第 ${comp.winner_rank_benter2} 位</strong></div>
-            <div>3.0 對數損失：<strong>${comp.log_loss_benter2}</strong></div>
+            <div>3.7 對數損失：<strong>${comp.log_loss_benter2}</strong></div>
           </div>
         </div>
       `;
@@ -604,17 +644,7 @@
         </div>
       `;
 
-      const divItems = [
-        divs.WIN ? `<span class="badge badge-cream mono-num">獨贏 #${divs.WIN.horse_no}: HK$${divs.WIN.dividend_per_10}</span>` : "",
-        divs.QUINELLA ? `<span class="badge badge-cream mono-num">連贏 (${escapeHtml(divs.QUINELLA.combination)}): HK$${divs.QUINELLA.dividend_per_10}</span>` : "",
-        divs.FORECAST ? `<span class="badge badge-cream mono-num">二重彩 (${escapeHtml(divs.FORECAST.combination)}): HK$${divs.FORECAST.dividend_per_10}</span>` : "",
-        divs.TRIO ? `<span class="badge badge-cream mono-num">單T (${escapeHtml(divs.TRIO.combination)}): HK$${divs.TRIO.dividend_per_10}</span>` : "",
-        ...Object.entries(divs.PLACE_QUINELLA || {}).map(
-          ([k, v]) => `<span class="badge badge-cream mono-num">位置Q (${escapeHtml(k)}): HK$${v}</span>`
-        ),
-      ]
-        .filter(Boolean)
-        .join("");
+      const divItems = buildDividendBadgesHtml(divs);
 
       const betsOutcomeHtml = raceBets.length
         ? `
@@ -653,7 +683,7 @@
       return;
     }
 
-    // Not settled yet: show waiting status + Top 3 Benter 3.0 contenders
+    // Not settled yet: show waiting status + Top 3 Benter 3.7 contenders
     if (statusBadge) {
       statusBadge.textContent = race.has_official_result ? "官方賽果就緒" : "等待開跑 / 派彩";
       statusBadge.className = `badge ${race.has_official_result ? "badge-sage" : "badge-warning"}`;
@@ -676,7 +706,7 @@
 
     const contendersHtml = top3.length
       ? `
-        <div class="res-subsection-title">Benter 3.0 賽前焦點馬匹 (前三勝率)</div>
+        <div class="res-subsection-title">Benter 3.7 賽前焦點馬匹 (前三勝率)</div>
         <div class="podium-list">
           ${top3
             .map(
@@ -873,7 +903,7 @@
                       <div class="text-sage" style="font-size:11.5px;margin-top:2px;">競賽事件：${escapeHtml(fin.steward_incident)}</div>
                     </div>
                     <div class="podium-stats mono-num">
-                      <div>3.0勝率: <strong class="text-sage">${(fin.benter2_prob * 100).toFixed(1)}%</strong></div>
+                      <div>3.7勝率: <strong class="text-sage">${(fin.benter2_prob * 100).toFixed(1)}%</strong></div>
                       <div class="text-muted">賠率: ${fin.market_win_odds}x</div>
                     </div>
                   </div>
@@ -882,13 +912,7 @@
               .join("")}
           </div>
           <div class="dividends-strip" style="margin-top:10px;">
-            <span class="badge badge-cream mono-num">獨贏 #${divs.WIN?.horse_no}: HK$${divs.WIN?.dividend_per_10}</span>
-            <span class="badge badge-cream mono-num">連贏 (${escapeHtml(divs.QUINELLA?.combination)}): HK$${divs.QUINELLA?.dividend_per_10}</span>
-            ${divs.FORECAST ? `<span class="badge badge-cream mono-num">二重彩 (${escapeHtml(divs.FORECAST.combination)}): HK$${divs.FORECAST.dividend_per_10}</span>` : ""}
-            ${divs.TRIO ? `<span class="badge badge-cream mono-num">單T (${escapeHtml(divs.TRIO.combination)}): HK$${divs.TRIO.dividend_per_10}</span>` : ""}
-            ${Object.entries(divs.PLACE_QUINELLA || {})
-              .map(([k, v]) => `<span class="badge badge-cream mono-num">位置Q (${escapeHtml(k)}): HK$${v}</span>`)
-              .join("")}
+            ${buildDividendBadgesHtml(divs)}
           </div>
         </div>
 
@@ -952,7 +976,7 @@
               <div style="display:flex;align-items:center;flex-wrap:wrap;gap:5px;">
                 <span class="hkjc-horse-num-pill">${r.horse_no}</span>
                 <strong>${escapeHtml(r.horse_name_ch)}</strong>
-                <span class="badge badge-cream">3.0排#${rankIdx + 1}</span>
+                <span class="badge badge-cream">3.7排#${rankIdx + 1}</span>
                 ${finBadge}
               </div>
               <div class="text-muted" style="font-size:11.5px;margin-top:4px;font-weight:500;">
@@ -1058,7 +1082,7 @@
               </div>
               <div style="font-size:15px;font-weight:800;margin-bottom:5px;">${escapeHtml(ex.selection_label)}</div>
               <div class="mono-num text-muted" style="font-size:12px;">
-                3.0 MC命中率: <strong class="text-sage">${(ex.benter2_prob * 100).toFixed(1)}%</strong> ·
+                3.7 MC命中率: <strong class="text-sage">${(ex.benter2_prob * 100).toFixed(1)}%</strong> ·
                 馬會實時賠率: <strong class="text-amber">${ex.market_odds} 倍</strong>
               </div>
               <div class="text-muted" style="font-size:11.5px;margin-top:5px;">${escapeHtml(ex.rationale)}</div>
@@ -1118,7 +1142,7 @@
         ${jpVal > 0 ? `<span class="badge badge-warning mono-num">官方多寶 ${fmtHkd(jpVal)}</span>` : ""}
         ${estVal > 0 ? `<span class="badge badge-sage mono-num">頭獎估計派彩 ${fmtHkd(estVal)}</span>` : ""}
         <span class="badge badge-cream mono-num">即時彩池投注額 ${fmtHkd(invVal)}</span>
-        <span class="badge badge-cream mono-num">模型版本 v${escapeHtml(tt.model_version || "3.0.0")}</span>
+        <span class="badge badge-cream mono-num">模型版本 v${escapeHtml(tt.model_version || "3.7.0")}</span>
         ${tt.official_dividends?.TT ? `<span class="badge badge-sage mono-num">官方三T派彩 HK$${Number(tt.official_dividends.TT.dividend_per_10).toLocaleString()}</span>` : ""}
         ${tt.official_dividends?.TT_CONSOL ? `<span class="badge badge-warning mono-num">安慰獎 HK$${Number(tt.official_dividends.TT_CONSOL.dividend_per_10).toLocaleString()}</span>` : ""}
       </div>
@@ -1244,7 +1268,7 @@
             <div class="pos-metrics mono-num">
               <div>本金: <strong>${fmtHkd(b.stake_hkd)}</strong></div>
               <div>機率: <strong>${(Number(b.benter2_prob) * 100).toFixed(1)}%</strong></div>
-              <div>賠率: <strong>${b.market_odds}x</strong> (EV +${b.expected_value_pct}%)</div>
+              <div>賠率: <strong>${b.market_odds}x</strong> (EV <span class="${fmtEvPct(b.expected_value_pct).cls}">${fmtEvPct(b.expected_value_pct).text}</span>)</div>
             </div>
             <div class="text-muted" style="font-size:11.5px;margin-top:6px;">${escapeHtml(b.rationale || "")}</div>
           </div>
@@ -1334,7 +1358,7 @@
               <span class="badge ${pnl >= 0 ? "badge-sage" : "badge-danger"} mono-num">${fmtHkd(pnl, true)}</span>
             </div>
             <div class="mono-num text-muted" style="font-size:11.5px;margin-top:6px;">
-              3.0損失 <strong class="text-sage">${Number(ev.benter2_log_loss).toFixed(3)}</strong> vs 1.0損失 ${Number(ev.benter1_log_loss).toFixed(3)}
+              3.7損失 <strong class="text-sage">${Number(ev.benter2_log_loss).toFixed(3)}</strong> vs 1.0損失 ${Number(ev.benter1_log_loss).toFixed(3)}
             </div>
             ${flaws
               .slice(0, 2)
@@ -1488,7 +1512,6 @@
   }
 
   function setupKeyboardTablistFallback() {
-    if ("focusGroup" in HTMLElement.prototype) return;
     document.querySelectorAll('[role="tablist"]').forEach((tablist) => {
       tablist.addEventListener("keydown", (e) => {
         if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
@@ -1580,61 +1603,60 @@
       }
     });
 
-    // 6. Settle Next Race & Evolve
-    $("hkjc-settle-next-btn")?.addEventListener("click", async () => {
-      const btn = $("hkjc-settle-next-btn");
+    // 6-8. Race Settlement Actions (rely on renderHkjc to compute final disabled state on success)
+    async function runSettleAction(btnId, endpoint, payloadBuilder, toastBuilder) {
+      const btn = $(btnId);
       if (btn) btn.disabled = true;
+      let syncedUi = false;
       try {
-        const res = await apiPost("/api/hkjc/settle", {});
+        const res = await apiPost(endpoint, payloadBuilder());
         const settledId = res.result?.settled_race?.race_id;
         if (settledId) selectedRaceId = settledId;
         renderHkjc(res.hkjc);
-        const evo = res.result?.evolution;
-        showToast(
-          `🏁 第 ${evo?.race_no} 場完賽結算 (損益 ${fmtHkd(evo?.race_pnl_hkd, true)})！模型已自動檢討並升級至 v${evo?.new_version}`
-        );
+        syncedUi = true;
+        showToast(toastBuilder(res));
       } catch (err) {
         showToast(`❌ ${err.message}`);
       } finally {
-        if (btn) btn.disabled = false;
+        if (btn && !syncedUi) btn.disabled = false;
       }
-    });
+    }
 
-    // 7. Settle Current Race & Evolve
-    $("hkjc-settle-current-btn")?.addEventListener("click", async () => {
-      const btn = $("hkjc-settle-current-btn");
-      if (btn) btn.disabled = true;
-      try {
-        const res = await apiPost("/api/hkjc/settle", { race_id: selectedRaceId });
-        const settledId = res.result?.settled_race?.race_id;
-        if (settledId) selectedRaceId = settledId;
-        renderHkjc(res.hkjc);
-        const evo = res.result?.evolution;
-        showToast(`🏁 第 ${evo?.race_no} 場已對比官方賽果結算並將模型升級至 v${evo?.new_version}`);
-      } catch (err) {
-        showToast(`❌ ${err.message}`);
-      } finally {
-        if (btn) btn.disabled = false;
-      }
-    });
+    $("hkjc-settle-next-btn")?.addEventListener("click", () =>
+      runSettleAction(
+        "hkjc-settle-next-btn",
+        "/api/hkjc/settle",
+        () => ({}),
+        (res) => {
+          const evo = res.result?.evolution;
+          return `🏁 第 ${evo?.race_no} 場完賽結算 (損益 ${fmtHkd(evo?.race_pnl_hkd, true)})！模型已自動檢討並升級至 v${evo?.new_version}`;
+        }
+      )
+    );
 
-    // 8. Settle All Remaining Races & Evolve Sequentially
-    $("hkjc-settle-all-btn")?.addEventListener("click", async () => {
-      const btn = $("hkjc-settle-all-btn");
-      if (btn) btn.disabled = true;
-      try {
-        const res = await apiPost("/api/hkjc/settle-all", {});
-        renderHkjc(res.hkjc);
-        const p = res.hkjc?.portfolio || {};
-        showToast(
-          `⚡ 全日 ${res.settled_count} 場逐場自進化完成！累計實戰損益 ${fmtHkd(p.realized_pnl_hkd, true)} (ROI ${p.roi_pct >= 0 ? "+" : ""}${p.roi_pct}%)`
-        );
-      } catch (err) {
-        showToast(`❌ ${err.message}`);
-      } finally {
-        if (btn) btn.disabled = false;
-      }
-    });
+    $("hkjc-settle-current-btn")?.addEventListener("click", () =>
+      runSettleAction(
+        "hkjc-settle-current-btn",
+        "/api/hkjc/settle",
+        () => ({ race_id: selectedRaceId }),
+        (res) => {
+          const evo = res.result?.evolution;
+          return `🏁 第 ${evo?.race_no} 場已對比官方賽果結算並將模型升級至 v${evo?.new_version}`;
+        }
+      )
+    );
+
+    $("hkjc-settle-all-btn")?.addEventListener("click", () =>
+      runSettleAction(
+        "hkjc-settle-all-btn",
+        "/api/hkjc/settle-all",
+        () => ({}),
+        (res) => {
+          const p = res.hkjc?.portfolio || {};
+          return `⚡ 全日 ${res.settled_count} 場逐場自進化完成！累計實戰損益 ${fmtHkd(p.realized_pnl_hkd, true)} (ROI ${p.roi_pct >= 0 ? "+" : ""}${p.roi_pct}%)`;
+        }
+      )
+    );
 
     // 9. Manual Live Sync with HKJC GraphQL
     $("hkjc-sync-btn")?.addEventListener("click", async () => {
@@ -1733,7 +1755,7 @@
         const res = await apiPost("/api/hkjc/reset", { reset_model_weights: true });
         selectedRaceId = res.hkjc?.next_open_race_id || null;
         renderHkjc(res.hkjc);
-        showToast("🔄 已完全重置注單與模型權重回初始 v3.0.0！");
+        showToast(`🔄 已完全重置注單與模型權重回初始 v${res.hkjc?.model_state?.version || "3.7.0"}！`);
       } catch (err) {
         showToast(`❌ ${err.message}`);
       }

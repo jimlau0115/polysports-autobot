@@ -8,10 +8,11 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <title>HKJC Quant 3.7 · 簡約治癒賽馬策略台</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%234e7a65'%3E%3Cpath d='M12 21c4.5-3 7-7.5 7-12 0-3-2-5-5-5-1.8 0-3.4.9-4.3 2.2C8.8 4.9 7.2 4 5.4 4 3 4 2 6.2 2 9c0 4.8 4.5 9 10 12z'/%3E%3C/svg%3E" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600;700&family=Noto+Sans+TC:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261130_healing_v2" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261130_healing_v3" />
 </head>
 <body>
   <!-- =================================================================== -->
@@ -85,7 +86,7 @@
             <p class="meeting-hero-meta" id="hkjc-main-meeting-meta">正在同步馬會實時排位與彩池數據</p>
           </div>
           <div class="meeting-hero-right">
-            <span class="pill-stat mono-num" id="hkjc-version-pill">模型 v3.0.0</span>
+            <span class="pill-stat mono-num" id="hkjc-version-pill">模型 v3.7.0</span>
             <span class="pill-stat" id="hkjc-main-turnover-pill">總投注額 --</span>
           </div>
         </section>
@@ -100,7 +101,7 @@
                 <div class="kpi-links">
                   <button type="button" id="hkjc-reset-day-btn" class="btn-link" title="重置本賽日注單並從第 1 場重新驗證，保留已進化權重">重跑本賽日</button>
                   <span class="dot-sep" aria-hidden="true">·</span>
-                  <button type="button" id="hkjc-reset-all-btn" class="btn-link" title="完全重置注單與模型權重回初始 v3.0.0">重置 v3.0</button>
+                  <button type="button" id="hkjc-reset-all-btn" class="btn-link" title="完全重置注單與模型權重回初始 v3.7">重置 v3.7</button>
                 </div>
               </div>
               <div class="kpi-equity-input-row">
@@ -151,7 +152,7 @@
           <!-- Card C: 預測優勢 -->
           <article class="cream-card kpi-card">
             <div class="kpi-header">
-              <span class="kpi-label">Benter 3.0 預測優勢</span>
+              <span class="kpi-label">Benter 3.7 預測優勢</span>
               <span class="badge badge-cream" id="hkjc-kpi-progress-badge">已進化 0 / 11 場</span>
             </div>
             <div class="kpi-value kpi-value-sm" id="hkjc-kpi-hit-summary">等待完賽對比</div>
@@ -300,7 +301,7 @@
                       <th>馬號 / 馬名 / 騎練</th>
                       <th>檔位 / 負磅 / 評分 / 近績</th>
                       <th>核心量化信號</th>
-                      <th>勝率：3.0 vs 1.0 &amp; 入位率</th>
+                      <th>勝率：3.7 vs 1.0 &amp; 入位率</th>
                       <th>馬會實時賠率</th>
                       <th class="text-right">期望值 &amp; 下注</th>
                     </tr>
@@ -437,7 +438,7 @@
       <div class="modal-header">
         <div>
           <h3 id="hkjc-tg-title">Telegram 自動推播設定</h3>
-          <p class="modal-subtitle">綁定後，每場開跑前與賽後升級將自動推播 Benter 3.0 策略至您的 Telegram</p>
+          <p class="modal-subtitle">綁定後，每場開跑前與賽後升級將自動推播 Benter 3.7 策略至您的 Telegram</p>
         </div>
         <button type="button" id="close-tg-modal-btn" class="btn btn-cream btn-icon" aria-label="關閉視窗">✕</button>
       </div>
@@ -481,6 +482,6 @@
     </div>
   </dialog>
 
-  <script src="/static/app.js?v=20261130_healing_v2" defer></script>
+  <script src="/static/app.js?v=20261130_healing_v3" defer></script>
 </body>
 </html>
