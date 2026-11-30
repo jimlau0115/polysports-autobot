@@ -1,8 +1,10 @@
 import asyncio
 import json
+import logging
 import math
 import os
 import re
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from html import unescape
@@ -18,6 +20,10 @@ from app.benter3_model import (
     OnlineMicrostructureHead,
     PlackettLuceGBDT,
     SetCrossHorseAttention,
+    assemble_v3_runner_vectors,
+    compute_import_pp_flag,
+    compute_market_excess_residual,
+    detect_gear_change,
     encode_going_wetness,
     lookup_sectional_par,
     make_par_key,
@@ -26,6 +32,8 @@ from app.benter3_model import (
     scale_early_split_diff,
 )
 from app.database import Database, utc_now_iso
+
+logger = logging.getLogger("hkjc_quant")
 
 
 HKJC_GRAPHQL_URL = "https://info.cld.hkjc.com/graphql/base/"
@@ -621,6 +629,7 @@ class HkjcQuantEngine:
         self.sync_source: str = "INITIALIZING"
         self._last_gql_sync_mono: float = 0.0
         self._sync_lock = asyncio.Lock()
+        self._retrain_lock = threading.Lock()
 
         # Load Benter 3.7 pretrained Listwise GBDT, Market-Residual GBDT, Set Attention & Dynamic Bayesian State-Space priors
         self._v3_artifact: Dict[str, Any] = {}
@@ -688,45 +697,69 @@ class HkjcQuantEngine:
             self._overlay_bayes_state_from_db(min_date="2026-11-30")
 
     def _overlay_bayes_state_from_db(self, min_date: str = "") -> None:
-        """Loads persisted 4D Bayesian horse state, TJ synergy & archived retraining overrides from SQLite."""
+        """Loads persisted 5D Bayesian horse state, TJ/Sire synergy & archived retraining overrides from SQLite."""
         try:
             with self.db._connect() as conn:
-                h_rows = conn.execute("SELECT * FROM hkjc_horse_bayesian_state").fetchall()
-                for row in h_rows:
-                    if min_date and str(row["last_race_date"] or "") < min_date:
-                        continue
-                    h_st = json.loads(row["state_json"])
-                    sf_saved = h_st.pop("_speed_figs", None)
-                    self.bayes_tracker.horses[row["horse_code"]] = h_st
-                    if isinstance(sf_saved, list):
-                        self.bayes_tracker.horse_speed_figs[row["horse_code"]] = [float(x) for x in sf_saved]
-                    if row["sectionals_json"]:
-                        self.bayes_tracker.horse_sectionals[row["horse_code"]] = json.loads(row["sectionals_json"])
-                t_rows = conn.execute("SELECT * FROM hkjc_tj_synergy").fetchall()
-                for row in t_rows:
-                    if min_date and str(row["updated_at"] or "") < min_date:
-                        continue
-                    self.bayes_tracker.tj_stats[row["tj_key"]] = json.loads(row["stats_json"])
-                s_rows = conn.execute("SELECT * FROM hkjc_sire_synergy").fetchall()
-                for row in s_rows:
-                    if min_date and str(row["updated_at"] or "") < min_date:
-                        continue
-                    self.bayes_tracker.sire_stats[row["sire_name"]] = json.loads(row["stats_json"])
-                # Load rolling residual delta fine-tuning overlay (never discarding 1,101-race pretrained GBDT!)
-                r_gbdt = conn.execute("SELECT value FROM settings WHERE key = 'hkjc_v3_rolled_gbdt'").fetchone()
-                if r_gbdt:
-                    payload = json.loads(r_gbdt["value"])
-                    if int(payload.get("feature_dim") or 0) == NUM_V3_FEATURES:
-                        if payload.get("set_attention"):
-                            self._v3_attn.load_dict(payload["set_attention"])
-                        if payload.get("delta_gbdt") and len(payload["delta_gbdt"].get("trees") or []) >= 1:
-                            self._v3_gbdt_delta.load_dict(payload["delta_gbdt"])
-                        self._v3_rolled_races_cnt = int(payload.get("archived_races_cnt", 0))
-                r_micro = conn.execute("SELECT value FROM settings WHERE key = 'hkjc_v3_micro_head'").fetchone()
-                if r_micro:
-                    self._v3_micro_head.load_dict(json.loads(r_micro["value"]))
-        except Exception:
-            pass
+                try:
+                    h_rows = conn.execute("SELECT * FROM hkjc_horse_bayesian_state").fetchall()
+                    for row in h_rows:
+                        if min_date and str(row["last_race_date"] or "") < min_date:
+                            continue
+                        h_st = json.loads(row["state_json"])
+                        sf_saved = h_st.pop("_speed_figs", None)
+                        self.bayes_tracker.horses[row["horse_code"]] = h_st
+                        if isinstance(sf_saved, list):
+                            self.bayes_tracker.horse_speed_figs[row["horse_code"]] = [
+                                (dict(x) if isinstance(x, dict) else float(x)) for x in sf_saved
+                            ]
+                        if row["sectionals_json"]:
+                            self.bayes_tracker.horse_sectionals[row["horse_code"]] = json.loads(row["sectionals_json"])
+                except Exception as exc:
+                    logger.warning("Failed overlaying hkjc_horse_bayesian_state: %s", exc)
+
+                try:
+                    t_rows = conn.execute("SELECT * FROM hkjc_tj_synergy").fetchall()
+                    for row in t_rows:
+                        tj_st = json.loads(row["stats_json"])
+                        eff_dt = str(tj_st.get("_last_date") or row["updated_at"] or "")
+                        if min_date and eff_dt < min_date:
+                            continue
+                        self.bayes_tracker.tj_stats[row["tj_key"]] = tj_st
+                except Exception as exc:
+                    logger.warning("Failed overlaying hkjc_tj_synergy: %s", exc)
+
+                try:
+                    s_rows = conn.execute("SELECT * FROM hkjc_sire_synergy").fetchall()
+                    for row in s_rows:
+                        sr_st = json.loads(row["stats_json"])
+                        eff_dt = str(sr_st.get("_last_date") or row["updated_at"] or "")
+                        if min_date and eff_dt < min_date:
+                            continue
+                        self.bayes_tracker.sire_stats[row["sire_name"]] = sr_st
+                except Exception as exc:
+                    logger.warning("Failed overlaying hkjc_sire_synergy: %s", exc)
+
+                try:
+                    r_gbdt = conn.execute("SELECT value FROM settings WHERE key = 'hkjc_v3_rolled_gbdt'").fetchone()
+                    if r_gbdt:
+                        payload = json.loads(r_gbdt["value"])
+                        if int(payload.get("feature_dim") or 0) == NUM_V3_FEATURES:
+                            if payload.get("set_attention"):
+                                self._v3_attn.load_dict(payload["set_attention"])
+                            if payload.get("delta_gbdt") and len(payload["delta_gbdt"].get("trees") or []) >= 1:
+                                self._v3_gbdt_delta.load_dict(payload["delta_gbdt"])
+                            self._v3_rolled_races_cnt = int(payload.get("archived_races_cnt", 0))
+                except Exception as exc:
+                    logger.warning("Failed overlaying hkjc_v3_rolled_gbdt: %s", exc)
+
+                try:
+                    r_micro = conn.execute("SELECT value FROM settings WHERE key = 'hkjc_v3_micro_head'").fetchone()
+                    if r_micro:
+                        self._v3_micro_head.load_dict(json.loads(r_micro["value"]))
+                except Exception as exc:
+                    logger.warning("Failed overlaying hkjc_v3_micro_head: %s", exc)
+        except Exception as exc:
+            logger.warning("Failed connecting to SQLite during Bayesian state overlay: %s", exc)
 
     def _archive_prerace_features(self, race: Dict[str, Any], features_mat: np.ndarray, pub_probs: List[float]) -> None:
         """Archives pre-race 37-dim live features (Trials, TrackWork, Multi-Pool Odds, Sectionals, Gear/Weight/Variant) for rolling joint retraining."""
@@ -769,11 +802,11 @@ class HkjcQuantEngine:
             pass
 
     def maybe_rolling_retrain_v3(self) -> bool:
-        """
-        Safely fine-tunes SetCrossHorseAttention and fits a regularized residual delta GBDT on TOP
-        of the frozen 1,101-race pretrained base with strict 80/20 chronological Val Early Stopping
-        so live updates never overwrite or forget multi-season institutional priors.
-        """
+        """Thread-safe wrapper around `_maybe_rolling_retrain_v3_locked`."""
+        with self._retrain_lock:
+            return self._maybe_rolling_retrain_v3_locked()
+
+    def _maybe_rolling_retrain_v3_locked(self) -> bool:
         try:
             with self.db._connect() as conn:
                 rows = conn.execute(
@@ -897,7 +930,8 @@ class HkjcQuantEngine:
                     ),
                 )
                 return True
-        except Exception:
+        except Exception as exc:
+            logger.warning("Rolling V3 retrain aborted cleanly: %s", exc)
             return False
 
     def _persist_bayes_state_to_db(
@@ -934,19 +968,23 @@ class HkjcQuantEngine:
                 for tj in updated_tj_keys:
                     if not tj or tj not in self.bayes_tracker.tj_stats:
                         continue
+                    tj_payload = dict(self.bayes_tracker.tj_stats[tj])
+                    tj_payload["_last_date"] = race_date
                     conn.execute(
                         "INSERT OR REPLACE INTO hkjc_tj_synergy (tj_key, stats_json, updated_at) VALUES (?, ?, ?)",
-                        (tj, json.dumps(self.bayes_tracker.tj_stats[tj], ensure_ascii=False), now),
+                        (tj, json.dumps(tj_payload, ensure_ascii=False), now),
                     )
                 for sr in updated_sires:
                     if not sr or sr not in self.bayes_tracker.sire_stats:
                         continue
+                    sr_payload = dict(self.bayes_tracker.sire_stats[sr])
+                    sr_payload["_last_date"] = race_date
                     conn.execute(
                         "INSERT OR REPLACE INTO hkjc_sire_synergy (sire_name, stats_json, updated_at) VALUES (?, ?, ?)",
-                        (sr, json.dumps(self.bayes_tracker.sire_stats[sr], ensure_ascii=False), now),
+                        (sr, json.dumps(sr_payload, ensure_ascii=False), now),
                     )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed persisting Bayesian stats to SQLite: %s", exc)
 
     def _init_hkjc_tables(self) -> None:
         with self.db._connect() as conn:
@@ -2771,7 +2809,7 @@ class HkjcQuantEngine:
                 surface=surface_str,
                 rating=float(r["rating"]),
                 mean_field_rating=mean_rating,
-                days_since_last=int(r.get("days_since_last") or 28),
+                days_since_last=int(r["days_since_last"]) if r.get("days_since_last") is not None else 28,
                 recent_positions=list(r.get("recent_positions") or []),
                 venue_code=venue_code,
                 going=going_str,
@@ -2805,68 +2843,42 @@ class HkjcQuantEngine:
             p_qin_mkt_tmp = max(0.005, r.get("qin_marginal_prob") or p_win_mkt_tmp)
             cpr_tmp = 0.55 * (p_qin_mkt_tmp / p_win_mkt_tmp) + 0.45 * (p_pla_mkt_tmp / p_win_mkt_tmp)
             style_closer_tend = (62.0 - gs_arr[idx]) / 20.0
-            gear_chg_val = 1.0 if re.search(r"[12]|-", str(r.get("gear_info") or "")) else 0.0
+            gear_chg_val = detect_gear_change(str(r.get("gear_info") or ""))
             bw_delta_z = max(-2.25, min(2.25, float(r.get("body_weight_delta") or 0) / 20.0))
             j_hot_i = float(intraday_jockey.get(r["jockey"], 0.0))
             t_hot_i = float(intraday_trainer.get(r["trainer"], 0.0))
             hot_hand_i = max(-1.0, min(1.0, 0.60 * j_hot_i + 0.40 * t_hot_i))
-            imp_t_u = str(r.get("import_type") or "").strip().upper()
-            st_k_u = int(bp["starts_known"])
-            is_new_cat = imp_t_u in ("PPG", "ISG") or ("新馬" in imp_t_u) or ("拍賣" in imp_t_u)
-            is_pp_cat = (not is_new_cat) and (imp_t_u == "PP" or imp_t_u == "自購馬")
-            imp_pp_val = 1.0 if (is_pp_cat and st_k_u < 3) else (-0.5 if (is_new_cat and st_k_u < 2) else 0.0)
+            imp_pp_val = compute_import_pp_flag(str(r.get("import_type") or ""), int(bp["starts_known"]))
+            dsl_val = int(r["days_since_last"]) if r.get("days_since_last") is not None else 28
 
-            v3_tokens[idx] = [
-                gs_z,
-                draw_norm,
-                dist_norm_f,
-                is_narrow_f,
-                bp["bayes_mu"],
-                float(r["form_score"]),
-                bp["last400_par_edge"],
-                w_z,
-                bp["first400_par_edge"],
-                wetness_f,
-            ]
-            X_v3[idx, 0] = 0.0
-            X_v3[idx, 1] = 0.0
-            X_v3[idx, 2] = bp["bayes_mu"]
-            X_v3[idx, 3] = bp["bayes_sigma"]
-            X_v3[idx, 4] = float(r["form_score"])
-            X_v3[idx, 5] = bp["last400_par_edge"]
-            X_v3[idx, 6] = bp["ground_loss_edge"]
-            X_v3[idx, 7] = float(r.get("trial_edge") or 0.0)
-            X_v3[idx, 8] = float(r.get("odds_velocity") or 0.0)
-            X_v3[idx, 9] = cpr_tmp
-            X_v3[idx, 10] = bp["tj_eb_synergy"]
-            X_v3[idx, 11] = w_z
-            X_v3[idx, 12] = rt_z
-            X_v3[idx, 13] = float(r.get("rating_delta") or 0)
-            X_v3[idx, 14] = draw_norm
-            X_v3[idx, 15] = dist_norm_f
-            X_v3[idx, 16] = is_hv_f
-            X_v3[idx, 17] = is_awt_f
-            X_v3[idx, 18] = is_narrow_f
-            X_v3[idx, 19] = gs_z
-            X_v3[idx, 20] = float(r.get("censored_boost") or 0.0)
-            X_v3[idx, 21] = (float(r.get("days_since_last") or 28) - 25.0) / 25.0
-            X_v3[idx, 22] = day_draw_bias * draw_norm
-            X_v3[idx, 23] = day_pace_bias * style_closer_tend
-            X_v3[idx, 26] = math.log1p(bp["starts_known"])
-            X_v3[idx, 27] = 1.0 if len(rec_pos_l) < 2 else 0.0
-            X_v3[idx, 28] = bp["first400_par_edge"]
-            X_v3[idx, 29] = bp["bayes_dist_slope"]
-            X_v3[idx, 30] = wetness_f
-            X_v3[idx, 31] = bp["bayes_wet_pref"]
-            X_v3[idx, 32] = bp["sire_alpha"]
-            X_v3[idx, 33] = gear_chg_val
-            X_v3[idx, 34] = bw_delta_z
-            X_v3[idx, 35] = day_track_variant
-            X_v3[idx, 36] = hot_hand_i
-            X_v3[idx, 37] = float(bp.get("variant_speed_fig") or 0.0)
-            X_v3[idx, 38] = float(bp.get("dist_jump_norm") or 0.0)
-            X_v3[idx, 39] = float(bp.get("trainer_change") or 0.0)
-            X_v3[idx, 40] = imp_pp_val
+            v3_tokens[idx], X_v3[idx] = assemble_v3_runner_vectors(
+                bayes_prior=bp,
+                form_score=float(r["form_score"]),
+                trial_edge=float(r.get("trial_edge") or 0.0),
+                odds_velocity=float(r.get("odds_velocity") or 0.0),
+                cross_pool_ratio=cpr_tmp,
+                weight_diff_z=w_z,
+                rating_z=rt_z,
+                rating_delta=float(r.get("rating_delta") or 0),
+                draw_norm=draw_norm,
+                dist_norm=dist_norm_f,
+                is_hv=is_hv_f,
+                is_awt=is_awt_f,
+                is_narrow=is_narrow_f,
+                gate_speed_z=gs_z,
+                censored_boost=float(r.get("censored_boost") or 0.0),
+                days_since_last=dsl_val,
+                day_draw_bias=day_draw_bias,
+                day_pace_bias=day_pace_bias,
+                style_closer_tend=style_closer_tend,
+                going_wetness=wetness_f,
+                gear_change=gear_chg_val,
+                body_weight_delta_z=bw_delta_z,
+                day_track_variant=day_track_variant,
+                intraday_hot_hand=hot_hand_i,
+                import_pp_flag=imp_pp_val,
+                is_low_sample_newcomer=(len(rec_pos_l) < 2),
+            )
 
         set_attn_arr, early_cong_arr = self._v3_attn.forward(v3_tokens)
         X_v3[:, 24] = set_attn_arr
@@ -4128,7 +4140,7 @@ class HkjcQuantEngine:
             rationale=rationale,
         )
 
-    def settle_race_and_evolve(self, race_id: Optional[str] = None) -> Dict[str, Any]:
+    def settle_race_and_evolve(self, race_id: Optional[str] = None, defer_retrain: bool = False) -> Dict[str, Any]:
         """
         Settles a completed HKJC race against REAL official HKJC results & dividends,
         compares pre-race predictions vs actual outcome, diagnoses residuals/biases,
@@ -4282,6 +4294,7 @@ class HkjcQuantEngine:
             settled_bets=settled_bets,
             race_staked_hkd=race_staked_hkd,
             race_pnl_hkd=race_pnl_hkd,
+            defer_retrain=defer_retrain,
         )
 
         # 4. Save Race Result to SQLite
@@ -4639,6 +4652,7 @@ class HkjcQuantEngine:
         settled_bets: List[Dict[str, Any]],
         race_staked_hkd: float,
         race_pnl_hkd: float,
+        defer_retrain: bool = False,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """
         Compares pre-race predictions against the real HKJC result, diagnoses empirical
@@ -4795,7 +4809,7 @@ class HkjcQuantEngine:
 
             # Fast Intraday Jockey & Trainer Hotness EMA update (consistent market-excess definition with offline corpus)
             p_pub_i = float(r_obj.get("public_prob") or (1.0 / max(2, n_ordered)))
-            mkt_excess_res = ((n_ordered + 1.0) / 2.0 - actual_pos) / max(2.0, n_ordered / 2.0) - (p_pub_i - 1.0 / max(2, n_ordered)) * 2.5
+            mkt_excess_res = compute_market_excess_residual(int(actual_pos), n_ordered, p_pub_i)
             j_key = str(r_obj.get("jockey") or "").strip()
             t_key = str(r_obj.get("trainer") or "").strip()
             if j_key:
@@ -5058,7 +5072,7 @@ class HkjcQuantEngine:
                     )
         except Exception:
             pass
-        if m_dt > "2026-11-29":
+        if m_dt > "2026-11-29" and not defer_retrain:
             self.maybe_rolling_retrain_v3()
 
         # Evolve Stage-2 V3 GBDT & SetAttention fusion weights using Plackett-Luce pairwise residuals (skipping dead-heat ties)
@@ -5862,8 +5876,10 @@ class HkjcQuantEngine:
                     if not (r.get("_lr_cache") or {}).get("perf_by_no"):
                         await self.sync_live_hkjc_data(force_refresh_cards=False)
                         r = next((x for x in self.races if x["race_id"] == r["race_id"]), r)
-                    res = self.settle_race_and_evolve(r["race_id"])
+                    res = self.settle_race_and_evolve(r["race_id"], defer_retrain=True)
                     await self.auto_push_after_settlement(res)
+                    if str(self.meeting_info.get("date") or "") > "2026-11-29":
+                        await asyncio.to_thread(self.maybe_rolling_retrain_v3)
                     return res
         return None
 

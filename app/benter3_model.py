@@ -143,6 +143,120 @@ def scale_early_split_diff(early400_par: float, early_sec: float) -> float:
     return (par - float(early_sec)) * (24.0 / par)
 
 
+def compute_import_pp_flag(import_type: str, starts_known: int) -> float:
+    """Encodes HKJC import class prior (+1.0 for experienced PP on first 3 HK starts, -0.5 for unraced PPG/ISG on first 2)."""
+    imp_u = str(import_type or "").strip().upper()
+    is_new_cat = imp_u in ("PPG", "ISG") or ("新馬" in imp_u) or ("拍賣" in imp_u)
+    is_pp_cat = (not is_new_cat) and (imp_u == "PP" or imp_u == "自購馬")
+    if is_pp_cat and starts_known < 3:
+        return 1.0
+    if is_new_cat and starts_known < 2:
+        return -0.5
+    return 0.0
+
+
+def detect_gear_change(gear_now: str, gear_prev: Optional[str] = None) -> float:
+    """Unified pre-race / historical gear change detector across RaceCard annotations ('1'/'2'/'-') and prior gear strings."""
+    import re as _re
+    g_n = str(gear_now or "").strip()
+    if _re.search(r"[12]|-", g_n):
+        return 1.0
+    if gear_prev is not None:
+        g_p = str(gear_prev or "").strip()
+        if any((tag in g_n) != (tag in g_p) for tag in ("B", "V", "PC", "XB", "CP")):
+            return 1.0
+    return 0.0
+
+
+def compute_market_excess_residual(actual_pos: int, n_field: int, mkt_win_prob: float) -> float:
+    """Unified market-excess finish residual for intraday jockey/trainer momentum."""
+    n_safe = max(2, int(n_field))
+    return ((n_safe + 1.0) / 2.0 - float(actual_pos)) / max(2.0, n_safe / 2.0) - (float(mkt_win_prob) - 1.0 / n_safe) * 2.5
+
+
+def assemble_v3_runner_vectors(
+    bayes_prior: Dict[str, float],
+    form_score: float,
+    trial_edge: float,
+    odds_velocity: float,
+    cross_pool_ratio: float,
+    weight_diff_z: float,
+    rating_z: float,
+    rating_delta: float,
+    draw_norm: float,
+    dist_norm: float,
+    is_hv: float,
+    is_awt: float,
+    is_narrow: float,
+    gate_speed_z: float,
+    censored_boost: float,
+    days_since_last: int,
+    day_draw_bias: float,
+    day_pace_bias: float,
+    style_closer_tend: float,
+    going_wetness: float,
+    gear_change: float,
+    body_weight_delta_z: float,
+    day_track_variant: float,
+    intraday_hot_hand: float,
+    import_pp_flag: float,
+    is_low_sample_newcomer: bool,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Single-source-of-truth builder returning (10-dim SetAttention token, 41-dim X_v3 feature vector)."""
+    tok = np.array([
+        gate_speed_z,
+        draw_norm,
+        dist_norm,
+        is_narrow,
+        float(bayes_prior.get("bayes_mu", 0.0)),
+        float(form_score),
+        float(bayes_prior.get("last400_par_edge", 0.0)),
+        weight_diff_z,
+        float(bayes_prior.get("first400_par_edge", 0.0)),
+        going_wetness,
+    ], dtype=np.float64)
+
+    x = np.zeros(NUM_V3_FEATURES, dtype=np.float64)
+    x[2] = float(bayes_prior.get("bayes_mu", 0.0))
+    x[3] = float(bayes_prior.get("bayes_sigma", 0.95))
+    x[4] = float(form_score)
+    x[5] = float(bayes_prior.get("last400_par_edge", 0.0))
+    x[6] = float(bayes_prior.get("ground_loss_edge", 0.0))
+    x[7] = float(trial_edge)
+    x[8] = float(odds_velocity)
+    x[9] = float(cross_pool_ratio)
+    x[10] = float(bayes_prior.get("tj_eb_synergy", 0.0))
+    x[11] = float(weight_diff_z)
+    x[12] = float(rating_z)
+    x[13] = float(rating_delta)
+    x[14] = float(draw_norm)
+    x[15] = float(dist_norm)
+    x[16] = float(is_hv)
+    x[17] = float(is_awt)
+    x[18] = float(is_narrow)
+    x[19] = float(gate_speed_z)
+    x[20] = float(censored_boost)
+    x[21] = (float(days_since_last) - 25.0) / 25.0
+    x[22] = float(day_draw_bias) * float(draw_norm)
+    x[23] = float(day_pace_bias) * float(style_closer_tend)
+    x[26] = math.log1p(int(bayes_prior.get("starts_known", 0)))
+    x[27] = 1.0 if is_low_sample_newcomer else 0.0
+    x[28] = float(bayes_prior.get("first400_par_edge", 0.0))
+    x[29] = float(bayes_prior.get("bayes_dist_slope", 0.0))
+    x[30] = float(going_wetness)
+    x[31] = float(bayes_prior.get("bayes_wet_pref", 0.0))
+    x[32] = float(bayes_prior.get("sire_alpha", 0.0))
+    x[33] = float(gear_change)
+    x[34] = float(body_weight_delta_z)
+    x[35] = max(-1.5, min(1.5, float(day_track_variant)))
+    x[36] = max(-1.0, min(1.0, float(intraday_hot_hand)))
+    x[37] = float(bayes_prior.get("variant_speed_fig", 0.0))
+    x[38] = float(bayes_prior.get("dist_jump_norm", 0.0))
+    x[39] = float(bayes_prior.get("trainer_change", 0.0))
+    x[40] = float(import_pp_flag)
+    return tok, x
+
+
 def lookup_sectional_par(
     pars: Dict[str, Dict[str, float]],
     venue: str,
