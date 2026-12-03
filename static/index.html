@@ -4,34 +4,30 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="color-scheme" content="light" />
-  <meta name="theme-color" content="#faf6f0" />
+  <meta name="theme-color" content="#f9f7f2" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <title>HKJC Quant 3.7 · 簡約治癒賽馬策略台</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%234e7a65'%3E%3Cpath d='M12 21c4.5-3 7-7.5 7-12 0-3-2-5-5-5-1.8 0-3.4.9-4.3 2.2C8.8 4.9 7.2 4 5.4 4 3 4 2 6.2 2 9c0 4.8 4.5 9 10 12z'/%3E%3C/svg%3E" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600;700&family=Noto+Sans+TC:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261130_healing_v3" />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600;700&family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..24,400..600,0..1,0&family=Noto+Sans+TC:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261203_stitch_v1" />
 </head>
 <body>
   <!-- =================================================================== -->
-  <!-- TOP NAVIGATION: 賽馬日 + 雙版面切換 + 基礎觸感控制                   -->
+  <!-- TOP NAVIGATION: Stitch 3-Zone Healing Cream Tactile Header          -->
   <!-- =================================================================== -->
-  <header class="topbar top-bar">
+  <header class="topbar">
     <div class="topbar-inner">
       <div class="topbar-left">
         <div class="brand-group">
           <div class="brand-logo" aria-hidden="true">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M12 21c4.5-3 7-7.5 7-12 0-3-2-5-5-5-1.8 0-3.4.9-4.3 2.2C8.8 4.9 7.2 4 5.4 4 3 4 2 6.2 2 9c0 4.8 4.5 9 10 12z"/>
-              <path d="M12 21V9"/>
-            </svg>
+            <span class="material-symbols-outlined">eco</span>
           </div>
           <div class="brand-text-wrap">
             <div class="brand-title-row">
-              <h1 class="brand-title">HKJC Quant 3.7</h1>
-              <span class="badge badge-sage" id="hkjc-meeting-pill">載入賽馬日中...</span>
+              <span class="brand-title" id="topbar-brand-title">HKJC Quant 3.7</span>
+              <span class="meeting-chip" id="hkjc-meeting-pill">載入賽馬日中...</span>
             </div>
             <p class="brand-subtitle">
               <span class="inline-status">
@@ -39,15 +35,15 @@
                 <span id="hkjc-sync-status-text">連線香港賽馬會數據源...</span>
               </span>
               <span class="dot-sep" aria-hidden="true">·</span>
-              <span>HKT <span id="header-hkt-clock" class="mono-num">--:--:--</span></span>
+              <span class="mono-num"><span id="header-hkt-clock">--:--:--</span> HKT</span>
             </p>
           </div>
         </div>
       </div>
 
-      <!-- Desktop & iPad Segmented Tactile View Switcher -->
-      <nav class="view-switcher-wrap" aria-label="版面切換">
-        <div class="view-switcher-track" focusgroup="tablist nomemory" role="tablist" aria-label="主版面與深度分析切換">
+      <!-- iPad & Desktop Recessed Tactile Segmented View Switcher -->
+      <nav class="view-switcher-wrap" aria-label="主次版面切換">
+        <div class="view-switcher-track" focusgroup="tablist nomemory" role="tablist" aria-label="賽事主版面與深度分析切換">
           <button type="button" id="view-tab-main" class="view-tab-btn" role="tab" aria-selected="true" focusgroupstart>
             賽事主版面
           </button>
@@ -57,12 +53,13 @@
         </div>
       </nav>
 
+      <!-- Right Tactile Ceramic Keycap Actions -->
       <div class="topbar-right">
-        <button type="button" id="hkjc-settle-next-btn" class="btn btn-primary btn-sm" title="根據馬會官方派彩結算下一場賽事並升級模型">
-          結算下一場
-        </button>
         <button type="button" id="hkjc-sync-btn" class="btn btn-cream btn-sm" title="立即向香港賽馬會同步最新賠率及賽果">
           同步賠率
+        </button>
+        <button type="button" id="hkjc-settle-next-btn" class="btn btn-primary btn-sm" title="根據馬會官方派彩結算下一場賽事並升級模型">
+          結算下一場
         </button>
       </div>
     </div>
@@ -72,39 +69,72 @@
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
   <!-- =================================================================== -->
-  <!-- VIEW 1: 主版面 (只保留：賽馬日、模擬投注額、盈虧、預測優勢、賽事選項、 -->
-  <!--         每場賽事的建議投注項目及結果)                                -->
+  <!-- MAIN CONTENT SHELL                                                  -->
   <!-- =================================================================== -->
   <main class="page-shell">
+    <!-- ================================================================= -->
+    <!-- VIEW 1: 主版面 (Strictly 7 Essentials from Stitch Designs)         -->
+    <!--   1. 賽馬日  2. 模擬投注額  3. 盈虧  4. 預測優勢                   -->
+    <!--   5. 賽事選項  6. 每場賽事的建議投注項目  7. 結果                  -->
+    <!-- ================================================================= -->
     <div id="view-panel-main" role="tabpanel" aria-labelledby="view-tab-main" tabindex="0">
       <div class="view-inner">
-        <!-- 1. 賽馬日摘要卡 (Race Meeting Day Strip) -->
-        <section class="meeting-hero-card" aria-label="賽馬日摘要">
-          <div class="meeting-hero-left">
-            <span class="eyebrow-tag">今日賽馬日</span>
-            <h2 class="meeting-hero-title" id="hkjc-main-meeting-title">載入香港賽馬日資訊中...</h2>
-            <p class="meeting-hero-meta" id="hkjc-main-meeting-meta">正在同步馬會實時排位與彩池數據</p>
-          </div>
-          <div class="meeting-hero-right">
-            <span class="pill-stat mono-num" id="hkjc-version-pill">模型 v3.7.0</span>
-            <span class="pill-stat" id="hkjc-main-turnover-pill">總投注額 --</span>
+        <!-- 1. 賽馬日編輯風橫幅 (Race Meeting Day Editorial Strip) -->
+        <section class="cream-card meeting-hero-card" aria-label="賽馬日摘要">
+          <div class="hero-glow" aria-hidden="true"></div>
+          <div class="meeting-hero-content">
+            <div class="meeting-hero-left">
+              <div class="meeting-eyebrow-row">
+                <span class="eyebrow-pill">
+                  <span class="material-symbols-outlined icon-xs" aria-hidden="true">calendar_today</span>
+                  <span>今日賽馬日</span>
+                </span>
+                <span class="meeting-sync-hint" id="hkjc-hero-sync-badge">HKJC 官方同步中</span>
+              </div>
+              <h1 class="meeting-hero-title" id="hkjc-main-meeting-title">載入香港賽馬日資訊中...</h1>
+              <p class="meeting-hero-meta">
+                <span class="meta-dot" aria-hidden="true"></span>
+                <span id="hkjc-main-meeting-meta">正在同步馬會實時排位與彩池數據</span>
+              </p>
+            </div>
+
+            <div class="meeting-hero-right">
+              <div class="stat-key-pill">
+                <span class="material-symbols-outlined stat-key-icon" aria-hidden="true">memory</span>
+                <div class="stat-key-body">
+                  <span class="stat-key-label">QUANT ENGINE</span>
+                  <span class="stat-key-val mono-num" id="hkjc-version-pill">模型 v3.7.0</span>
+                </div>
+              </div>
+              <div class="stat-key-pill">
+                <span class="material-symbols-outlined stat-key-icon" aria-hidden="true">payments</span>
+                <div class="stat-key-body">
+                  <span class="stat-key-label">TOTAL POOL</span>
+                  <span class="stat-key-val mono-num" id="hkjc-main-turnover-pill">總投注額 --</span>
+                </div>
+              </div>
+            </div>
           </div>
         </section>
 
-        <!-- 2. 三大核心指標：模擬投注額 · 盈虧 · 預測優勢 -->
-        <section class="kpi-bento-3" aria-label="模擬投注額、盈虧與預測優勢">
-          <!-- Card A: 模擬投注額 -->
-          <article class="cream-card kpi-card">
+        <!-- 2. 非對稱 Bento 核心指標列：模擬投注額 · 盈虧 · 預測優勢 -->
+        <section class="kpi-bento-grid" aria-label="模擬投注額、盈虧與預測優勢">
+          <!-- Card A (Wider: 5 cols on desktop): 模擬投注額 -->
+          <article class="cream-card kpi-card kpi-card-bankroll">
             <form id="hkjc-bankroll-form" action="/api/hkjc/bankroll" method="POST" aria-labelledby="hkjc-bankroll-label" class="kpi-bankroll-form">
               <div class="kpi-header">
-                <label for="hkjc-kpi-equity-input" id="hkjc-bankroll-label" class="kpi-label">模擬投注額 (HKD)</label>
+                <div class="kpi-title-group">
+                  <span class="material-symbols-outlined kpi-icon" aria-hidden="true">account_balance_wallet</span>
+                  <label for="hkjc-kpi-equity-input" id="hkjc-bankroll-label" class="kpi-label">模擬投注額 (HKD)</label>
+                </div>
                 <div class="kpi-links">
                   <button type="button" id="hkjc-reset-day-btn" class="btn-link" title="重置本賽日注單並從第 1 場重新驗證，保留已進化權重">重跑本賽日</button>
                   <span class="dot-sep" aria-hidden="true">·</span>
-                  <button type="button" id="hkjc-reset-all-btn" class="btn-link" title="完全重置注單與模型權重回初始 v3.7">重置 v3.7</button>
+                  <button type="button" id="hkjc-reset-all-btn" class="btn-link" title="完全重置注單與模型權重回初始 v3.0.0">重置 v3.0</button>
                 </div>
               </div>
-              <div class="kpi-equity-input-row">
+
+              <div class="recessed-input-tray">
                 <span class="kpi-currency-prefix mono-num" aria-hidden="true">HK$</span>
                 <input
                   type="text"
@@ -122,23 +152,26 @@
                   aria-describedby="hkjc-bankroll-help"
                   required
                 />
-                <button type="submit" id="hkjc-save-bankroll-btn" class="btn btn-primary btn-sm">套用</button>
+                <button type="submit" id="hkjc-save-bankroll-btn" class="btn btn-primary btn-tray">套用</button>
               </div>
-              <div class="kpi-sub" id="hkjc-bankroll-help">
-                可用現金 <strong id="hkjc-kpi-cash" class="mono-num">HK$100,000</strong>
-                <span class="dot-sep" aria-hidden="true">·</span>
-                未結算 <strong id="hkjc-kpi-open-stake" class="mono-num">HK$0</strong>
+
+              <div class="kpi-footer-split" id="hkjc-bankroll-help">
+                <span>可用現金 <strong id="hkjc-kpi-cash" class="mono-num">HK$100,000</strong></span>
+                <span>未結算 <strong id="hkjc-kpi-open-stake" class="mono-num">HK$0</strong></span>
               </div>
             </form>
           </article>
 
-          <!-- Card B: 盈虧 -->
-          <article class="cream-card kpi-card">
+          <!-- Card B (4 cols on desktop): 當日累計盈虧 -->
+          <article class="cream-card kpi-card kpi-card-pnl">
             <div class="kpi-header">
-              <span class="kpi-label">當日累計盈虧</span>
-              <div class="kpi-links">
-                <span class="badge badge-sage" id="hkjc-kpi-roi-badge">+0.00% ROI</span>
-                <span class="kpi-tag" id="hkjc-kpi-winrate-tag">命中率 --%</span>
+              <div class="kpi-title-group">
+                <span class="material-symbols-outlined kpi-icon" aria-hidden="true">trending_up</span>
+                <span class="kpi-label">當日累計盈虧</span>
+              </div>
+              <div class="kpi-badges">
+                <span class="badge badge-sage mono-num" id="hkjc-kpi-roi-badge">+0.00% ROI</span>
+                <span class="badge badge-white mono-num" id="hkjc-kpi-winrate-tag">進行中 0 筆</span>
               </div>
             </div>
             <div class="kpi-value mono-num" id="hkjc-kpi-pnl">HK$0</div>
@@ -149,49 +182,58 @@
             </div>
           </article>
 
-          <!-- Card C: 預測優勢 -->
-          <article class="cream-card kpi-card">
+          <!-- Card C (3 cols on desktop): Benter 3.0 預測優勢 -->
+          <article class="cream-card kpi-card kpi-card-edge">
             <div class="kpi-header">
-              <span class="kpi-label">Benter 3.7 預測優勢</span>
-              <span class="badge badge-cream" id="hkjc-kpi-progress-badge">已進化 0 / 11 場</span>
+              <div class="kpi-title-group">
+                <span class="material-symbols-outlined kpi-icon" aria-hidden="true">auto_awesome</span>
+                <span class="kpi-label">Benter 3.0 預測優勢</span>
+              </div>
+              <span class="badge badge-white mono-num" id="hkjc-kpi-progress-badge">已進化 0 / 11 場</span>
             </div>
-            <div class="kpi-value kpi-value-sm" id="hkjc-kpi-hit-summary">等待完賽對比</div>
+            <div class="kpi-value kpi-value-sm" id="hkjc-kpi-hit-summary">等待首場完賽對比</div>
             <div class="kpi-sub" id="hkjc-kpi-logloss-sub">
               對數損失 (Log-Loss)：<strong class="mono-num">-- vs --</strong>
             </div>
           </article>
         </section>
 
-        <!-- 3. 賽事選項 (Single-Row Horizontal Tactile Race Selector R1..R11) -->
+        <!-- 3. 賽事選項 (Single-Row Horizontal Tactile Race Tiles R1..R11) -->
         <section class="race-selector-section" aria-label="賽事選項">
           <div class="section-label-row">
-            <span class="section-label">賽事選項</span>
-            <span class="section-hint" id="hkjc-race-selector-hint">左右滑動選擇場次</span>
+            <div class="section-label-left">
+              <h2 class="section-label">賽事選項</h2>
+              <span class="section-hint" id="hkjc-race-selector-hint">左右滑動選擇場次</span>
+            </div>
+            <div class="section-label-right" id="hkjc-race-count-pill">
+              <span class="material-symbols-outlined icon-xs" aria-hidden="true">swipe</span>
+              <span>載入場次中</span>
+            </div>
           </div>
           <div class="race-tablist scroller" id="hkjc-race-tablist" focusgroup="tablist nomemory" role="tablist" aria-label="香港賽馬會全日賽事列表">
-            <!-- Populated dynamically with R1..R11 -->
+            <!-- Dynamically populated tactile R1..R11 tiles -->
           </div>
         </section>
 
-        <!-- 4. 本場標題摘要列 -->
+        <!-- 4. 本場焦點摘要列 (Selected Race Focus Strip) -->
         <section class="cream-card race-focus-bar" id="hkjc-main-race-summary" aria-live="polite">
           <!-- Populated dynamically -->
         </section>
 
-        <!-- 5. 主工作區雙欄（平板/桌面並排；手機單欄）：建議投注項目 + 本場結果 -->
-        <div class="main-split-grid">
-          <!-- Left: 每場賽事的建議投注項目 -->
-          <section class="cream-card main-section-card" aria-labelledby="main-rec-heading">
-            <div class="panel-header">
-              <div class="panel-title-row">
-                <h2 class="panel-title" id="main-rec-heading">本場建議投注項目</h2>
-                <span class="badge badge-cream" id="hkjc-main-rec-count">0 項策略</span>
+        <!-- 5. 雙欄主工作區（iPad/桌面左右並排；iPhone 單欄流暢堆疊） -->
+        <section class="main-split-grid" aria-label="本場建議投注與賽果">
+          <!-- Left Column: 每場賽事的建議投注項目 -->
+          <div class="cream-card workspace-card" aria-labelledby="main-rec-heading">
+            <div class="card-head">
+              <div class="card-head-title-row">
+                <h2 class="card-title" id="main-rec-heading">本場建議投注項目</h2>
+                <span class="badge badge-white mono-num" id="hkjc-main-rec-count">0 項策略</span>
               </div>
-              <div class="panel-actions">
-                <button type="button" id="hkjc-auto-bet-btn" class="btn btn-cream btn-sm" title="根據目前模型權重為本場生成正期望值 (+EV) 凱利注單">
+              <div class="card-head-actions">
+                <button type="button" id="hkjc-auto-bet-btn" class="btn btn-white btn-xs" title="根據目前模型權重為本場生成正期望值 (+EV) 凱利注單">
                   部署 +EV 注單
                 </button>
-                <button type="button" id="hkjc-settle-current-btn" class="btn btn-primary btn-sm">
+                <button type="button" id="hkjc-settle-current-btn" class="btn btn-primary btn-xs">
                   結算本場
                 </button>
               </div>
@@ -199,52 +241,57 @@
             <div id="hkjc-main-recommendations" class="main-rec-list">
               <div class="empty-cell">正在計算本場量化建議投注項目...</div>
             </div>
-          </section>
+          </div>
 
-          <!-- Right: 每場賽事的結果與派彩 -->
-          <section class="cream-card main-section-card" aria-labelledby="main-res-heading">
-            <div class="panel-header">
-              <div class="panel-title-row">
-                <h2 class="panel-title" id="main-res-heading">本場賽果與盈虧結果</h2>
-                <span class="badge badge-cream" id="hkjc-main-res-status">等待結果</span>
+          <!-- Right Column: 本場賽果與盈虧結果 -->
+          <div class="cream-card workspace-card" aria-labelledby="main-res-heading">
+            <div class="card-head">
+              <div class="card-head-title-row">
+                <h2 class="card-title" id="main-res-heading">本場賽果與盈虧結果</h2>
+                <span class="badge badge-sage-soft" id="hkjc-main-res-status">等待結果</span>
               </div>
-              <div class="panel-actions">
-                <button type="button" id="hkjc-push-tg-btn" class="btn btn-cream btn-sm" title="發送本場策略至 Telegram">
-                  推播 TG
+              <div class="card-head-actions">
+                <button type="button" id="hkjc-push-tg-btn" class="btn btn-white btn-xs" title="發送本場策略至 Telegram">
+                  <span class="material-symbols-outlined icon-xs icon-sage" aria-hidden="true">send</span>
+                  <span>推播 TG</span>
                 </button>
               </div>
             </div>
             <div id="hkjc-main-results" class="main-res-body" aria-live="polite">
               <div class="empty-cell">等待選擇場次...</div>
             </div>
-          </section>
-        </div>
+          </div>
+        </section>
       </div>
     </div>
 
-    <!-- =================================================================== -->
-    <!-- VIEW 2: 第二個版面 (深度分析 & Log：跑道偏差、步速分佈、排位全表、   -->
-    <!--         複式彩池、三T、策略帳本、模型進化權重、Telegram 推播紀錄)      -->
-    <!-- =================================================================== -->
+    <!-- ================================================================= -->
+    <!-- VIEW 2: 第二版面 (深度分析 & 系統日誌 — Stitch Analytics Layout)   -->
+    <!-- ================================================================= -->
     <div id="view-panel-analytics" role="tabpanel" aria-labelledby="view-tab-analytics" hidden="until-found">
       <div class="view-inner">
-        <!-- Page 2 Header & Sub-Navigation -->
-        <section class="analytics-header-card">
-          <div>
-            <span class="eyebrow-tag">第二版面 · 量化模型與紀錄</span>
-            <h2 class="analytics-title">深度分析 &amp; 系統日誌 (Analytics &amp; Logs)</h2>
+        <!-- 1. Secondary View Header Card -->
+        <section class="cream-card analytics-header-card">
+          <div class="analytics-header-left">
+            <div class="analytics-eyebrow">
+              <span class="meta-dot" aria-hidden="true"></span>
+              <span>第二版面 · 量化模型與紀錄</span>
+            </div>
+            <h2 class="analytics-title">深度分析 &amp; 系統日誌</h2>
           </div>
           <div class="analytics-actions">
-            <button type="button" id="hkjc-settle-all-btn" class="btn btn-primary btn-sm" title="依序對全日所有已完賽場次進行逐場無未來函數結算與連續自進化升級">
-              全日逐場結算進化
+            <button type="button" id="hkjc-settle-all-btn" class="btn btn-primary" title="依序對全日所有已完賽場次進行逐場無未來函數結算與連續自進化升級">
+              <span class="material-symbols-outlined icon-sm" aria-hidden="true">auto_awesome</span>
+              <span>全日逐場結算進化</span>
             </button>
-            <button type="button" id="open-tg-modal-btn" class="btn btn-cream btn-sm" title="設定 Telegram Bot Token 與 Chat ID">
-              Telegram 綁定
+            <button type="button" id="open-tg-modal-btn" class="btn btn-white" title="設定 Telegram Bot Token 與 Chat ID">
+              <span class="material-symbols-outlined icon-sm icon-sage" aria-hidden="true">send</span>
+              <span>Telegram 綁定</span>
             </button>
           </div>
         </section>
 
-        <!-- Sub-tabs inside View 2 -->
+        <!-- 2. Recessed Tactile Sub-Tab Bar -->
         <div class="subtab-bar scroller" focusgroup="tablist nomemory" role="tablist" aria-label="深度分析與日誌分頁">
           <button type="button" id="subtab-quant" class="subtab-btn" role="tab" aria-selected="true" focusgroupstart>
             跑道偏差與馬匹全表
@@ -260,37 +307,52 @@
           </button>
         </div>
 
-        <!-- Subpanel 1: Track Bias, Speed Map, Post-Race Flaw Diagnosis, Full Runners Table, Exotics & Triple Trio -->
+        <!-- Subpanel 1: Track Bias + Speed Map + Post-Race + Full Runners Matrix + Exotics + Triple Trio -->
         <div id="subpanel-quant" role="tabpanel" aria-labelledby="subtab-quant" tabindex="0">
           <div class="subpanel-stack">
-            <!-- Track Bias Card (Moved from Main View) -->
-            <section class="cream-card bias-summary-card" aria-label="當日跑道實時學習偏差">
-              <div class="kpi-header">
-                <span class="kpi-label">當日跑道實時學習偏差 (Track Bias)</span>
-                <span class="badge badge-cream mono-num" id="hkjc-kpi-theta-badge">θ₂=0.810 · θ₃=0.710</span>
-              </div>
-              <div class="kpi-value kpi-value-sm" id="hkjc-kpi-bias-summary">內外檔均勢 · 步速均勢</div>
-              <div class="kpi-sub" id="hkjc-kpi-bias-sub">
-                隨每場完賽自動從實際三甲檔位與沿途走位動態校準
-              </div>
-            </section>
+            <!-- Track Bias & Speed Map 2-Column Bento Pair (from Stitch analytics-ipad.png) -->
+            <div class="analytics-pair-grid">
+              <section class="cream-card bias-summary-card" aria-label="當日跑道實時學習偏差">
+                <div class="bias-top-block">
+                  <div class="kpi-header">
+                    <div class="kpi-title-group">
+                      <span class="material-symbols-outlined kpi-icon" aria-hidden="true">analytics</span>
+                      <h3 class="card-title">當日跑道實時學習偏差 (Track Bias)</h3>
+                    </div>
+                    <span class="badge badge-recessed mono-num" id="hkjc-kpi-theta-badge">θ₂=0.810 · θ₃=0.710</span>
+                  </div>
+                  <div class="bias-headline" id="hkjc-kpi-bias-summary">內外檔均勢 · 步速均勢</div>
+                  <p class="kpi-sub" id="hkjc-kpi-bias-sub">
+                    隨每場完賽自動從實際三甲檔位與沿途走位動態校準
+                  </p>
+                </div>
 
-            <!-- Detailed Race Speed Map & Pace Banner -->
-            <section class="cream-card race-header-panel" id="hkjc-race-banner">
-              <!-- Populated dynamically -->
-            </section>
+                <!-- Dynamic Inline SVG Track Bias Curve -->
+                <div class="bias-chart-well" id="hkjc-bias-svg-wrap">
+                  <!-- Rendered dynamically from live day_draw_bias -->
+                </div>
+              </section>
 
-            <!-- Post-Race Official Flaws & Weight Updates (Shown when settled) -->
+              <section class="cream-card speedmap-card" id="hkjc-race-banner" aria-label="步速博弈與預計走位">
+                <!-- Populated dynamically with 4-lane Stitch Speed Map -->
+              </section>
+            </div>
+
+            <!-- Post-Race Official Flaws & Weight Updates (Shown when selected race is settled) -->
             <section class="cream-card postrace-panel hidden" id="hkjc-postrace-panel" aria-live="polite">
               <!-- Populated dynamically -->
             </section>
 
-            <!-- Full Runners Quant Table (Responsive card collapse on iPhone) -->
+            <!-- Full Runners Quantitative Pricing Matrix Card -->
             <section class="cream-card table-panel">
-              <div class="panel-header">
-                <div class="panel-title-row">
-                  <h3 class="panel-title" id="hkjc-table-title">參賽馬匹實時量化定價與凱利矩陣</h3>
-                  <span class="badge badge-cream" id="hkjc-field-rule-badge">馬會實時獨贏 / 位置賠率</span>
+              <div class="card-head">
+                <div class="card-head-title-row">
+                  <span class="material-symbols-outlined kpi-icon" aria-hidden="true">table_chart</span>
+                  <h3 class="card-title" id="hkjc-table-title">參賽馬匹實時量化定價與凱利矩陣</h3>
+                </div>
+                <div class="table-legend-row">
+                  <span class="legend-dot" aria-hidden="true"></span>
+                  <span id="hkjc-field-rule-badge">馬會實時獨贏 / 位置賠率</span>
                 </div>
               </div>
               <div tabindex="0" role="region" aria-labelledby="hkjc-runners-caption" class="table-wrapper hkjc-table-wrapper">
@@ -298,12 +360,12 @@
                   <caption id="hkjc-runners-caption" class="sr-only">香港賽馬會參賽馬匹量化勝率、馬會實時賠率與凱利建議注碼表</caption>
                   <thead>
                     <tr>
-                      <th>馬號 / 馬名 / 騎練</th>
-                      <th>檔位 / 負磅 / 評分 / 近績</th>
-                      <th>核心量化信號</th>
-                      <th>勝率：3.7 vs 1.0 &amp; 入位率</th>
-                      <th>馬會實時賠率</th>
-                      <th class="text-right">期望值 &amp; 下注</th>
+                      <th scope="col">馬號 / 馬名 / 騎練</th>
+                      <th scope="col">檔位 / 負磅 / 評分</th>
+                      <th scope="col">量化訊號</th>
+                      <th scope="col">勝率 (3.0 vs 1.0) / 位置率</th>
+                      <th scope="col">實時賠率 (W/P)</th>
+                      <th scope="col" class="text-right">期望值 &amp; 凱利注碼</th>
                     </tr>
                   </thead>
                   <tbody id="hkjc-runners-tbody">
@@ -315,12 +377,13 @@
               </div>
             </section>
 
-            <!-- Exotic Recommendations Grid -->
+            <!-- Exotics Panel -->
             <section class="cream-card exotic-panel">
-              <div class="panel-header">
-                <div class="panel-title-row">
-                  <h3 class="panel-title">複式彩池高期望值策略 (QIN / QPL / FCT / TRI × 20,000次蒙地卡羅)</h3>
-                  <span class="badge badge-sage">萬次模擬分布</span>
+              <div class="card-head">
+                <div class="card-head-title-row">
+                  <span class="material-symbols-outlined kpi-icon" aria-hidden="true">hub</span>
+                  <h3 class="card-title">複式彩池高期望值策略 (QIN / QPL / FCT / TRI)</h3>
+                  <span class="badge badge-sage-soft">20,000次蒙地卡羅</span>
                 </div>
               </div>
               <div id="hkjc-exotic-grid" class="exotic-grid">
@@ -330,15 +393,17 @@
 
             <!-- Triple Trio (三T) Panel -->
             <section class="cream-card triple-trio-panel hidden" id="hkjc-triple-trio-panel" aria-labelledby="hkjc-tt-title">
-              <div class="panel-header">
-                <div class="panel-title-row">
-                  <h3 class="panel-title" id="hkjc-tt-title">三T (Triple Trio / 3T) 跨關量化預測與膽拖組合</h3>
-                  <span class="badge badge-sage" id="hkjc-tt-legs-badge">第 5・6・7 場</span>
-                  <span class="badge badge-cream" id="hkjc-tt-status-badge">將於頭關前 5 分鐘鎖定並推播 TG</span>
+              <div class="card-head">
+                <div class="card-head-title-row">
+                  <span class="material-symbols-outlined kpi-icon" aria-hidden="true">workspace_premium</span>
+                  <h3 class="card-title" id="hkjc-tt-title">三T (Triple Trio / 3T) 跨關量化預測與膽拖組合</h3>
+                  <span class="badge badge-sage-soft" id="hkjc-tt-legs-badge">第 5・6・7 場</span>
+                  <span class="badge badge-white" id="hkjc-tt-status-badge">將於頭關前 5 分鐘鎖定並推播 TG</span>
                 </div>
-                <div class="panel-actions">
-                  <button type="button" id="hkjc-push-tt-btn" class="btn btn-cream btn-sm">
-                    推送 3T 預測至 TG
+                <div class="card-head-actions">
+                  <button type="button" id="hkjc-push-tt-btn" class="btn btn-white btn-xs">
+                    <span class="material-symbols-outlined icon-xs icon-sage" aria-hidden="true">send</span>
+                    <span>推送 3T 至 TG</span>
                   </button>
                 </div>
               </div>
@@ -353,9 +418,10 @@
         <div id="subpanel-ledger" role="tabpanel" aria-labelledby="subtab-ledger" hidden="until-found">
           <div class="subpanel-stack">
             <section class="cream-card">
-              <div class="panel-header">
-                <div class="panel-title-row">
-                  <h3 class="panel-title">模擬策略帳本明細</h3>
+              <div class="card-head">
+                <div class="card-head-title-row">
+                  <span class="material-symbols-outlined kpi-icon" aria-hidden="true">receipt_long</span>
+                  <h3 class="card-title">模擬策略帳本明細</h3>
                 </div>
                 <div class="ledger-filter-bar">
                   <button type="button" id="filter-bets-all" class="filter-chip active">全部場次</button>
@@ -373,14 +439,20 @@
           <div class="subpanel-stack">
             <div class="evo-two-col">
               <section class="cream-card">
-                <div class="panel-header">
-                  <h3 class="panel-title">六大子模型實時權重 (防竄改鎖定)</h3>
+                <div class="card-head">
+                  <div class="card-head-title-row">
+                    <span class="material-symbols-outlined kpi-icon" aria-hidden="true">tune</span>
+                    <h3 class="card-title">六大子模型實時權重 (防竄改鎖定)</h3>
+                  </div>
                 </div>
                 <div id="hkjc-weights-grid" class="weights-compact-list"></div>
               </section>
               <section class="cream-card">
-                <div class="panel-header">
-                  <h3 class="panel-title">逐場賽後檢討與升級日誌</h3>
+                <div class="card-head">
+                  <div class="card-head-title-row">
+                    <span class="material-symbols-outlined kpi-icon" aria-hidden="true">history_edu</span>
+                    <h3 class="card-title">逐場賽後檢討與升級日誌</h3>
+                  </div>
                 </div>
                 <div id="hkjc-evolutions-list" class="log-cards-list"></div>
               </section>
@@ -392,13 +464,14 @@
         <div id="subpanel-tg" role="tabpanel" aria-labelledby="subtab-tg" hidden="until-found">
           <div class="subpanel-stack">
             <section class="cream-card">
-              <div class="panel-header">
-                <div class="panel-title-row">
-                  <h3 class="panel-title">Telegram 推播紀錄</h3>
-                  <span class="badge badge-cream" id="hkjc-tg-status-pill">檢查 Telegram 設定中...</span>
+              <div class="card-head">
+                <div class="card-head-title-row">
+                  <span class="material-symbols-outlined kpi-icon" aria-hidden="true">send</span>
+                  <h3 class="card-title">Telegram 推播紀錄</h3>
+                  <span class="badge badge-white" id="hkjc-tg-status-pill">檢查 Telegram 設定中...</span>
                 </div>
-                <div class="panel-actions">
-                  <button type="button" id="side-push-tg-btn" class="btn btn-primary btn-sm">
+                <div class="card-head-actions">
+                  <button type="button" id="side-push-tg-btn" class="btn btn-primary btn-xs">
                     立即推播本場策略
                   </button>
                 </div>
@@ -411,21 +484,23 @@
     </div>
   </main>
 
+  <footer class="site-footer">
+    <div class="site-footer-inner">
+      <span>HKJC Quant 3.7 · 簡約治癒賽馬策略台</span>
+      <span>Calm &amp; Precise · Benter 3.0 Quantitative Racing</span>
+    </div>
+  </footer>
+
   <!-- =================================================================== -->
   <!-- IPHONE BOTTOM SAFE-AREA TACTILE NAVIGATION DOCK (< 768px)            -->
   <!-- =================================================================== -->
   <nav class="mobile-bottom-dock" aria-label="手機底部版面導覽">
     <button type="button" id="mobile-dock-main" class="dock-btn active" aria-pressed="true">
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>
-      </svg>
+      <span class="material-symbols-outlined" aria-hidden="true">home</span>
       <span>賽事主版面</span>
     </button>
     <button type="button" id="mobile-dock-analytics" class="dock-btn" aria-pressed="false">
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M3 3v18h18"/>
-        <path d="M7 15l4-4 4 3 5-6"/>
-      </svg>
+      <span class="material-symbols-outlined" aria-hidden="true">show_chart</span>
       <span>分析 &amp; Log</span>
     </button>
   </nav>
@@ -438,9 +513,11 @@
       <div class="modal-header">
         <div>
           <h3 id="hkjc-tg-title">Telegram 自動推播設定</h3>
-          <p class="modal-subtitle">綁定後，每場開跑前與賽後升級將自動推播 Benter 3.7 策略至您的 Telegram</p>
+          <p class="modal-subtitle">綁定後，每場開跑前與賽後升級將自動推播 Benter 3.0 策略至您的 Telegram</p>
         </div>
-        <button type="button" id="close-tg-modal-btn" class="btn btn-cream btn-icon" aria-label="關閉視窗">✕</button>
+        <button type="button" id="close-tg-modal-btn" class="btn btn-white btn-icon" aria-label="關閉視窗">
+          <span class="material-symbols-outlined" aria-hidden="true">close</span>
+        </button>
       </div>
 
       <form id="hkjc-tg-form" class="modal-body">
@@ -475,13 +552,13 @@
         </div>
 
         <div class="modal-footer">
-          <button type="button" id="test-tg-push-btn" class="btn btn-cream">儲存並立即測試發送</button>
+          <button type="button" id="test-tg-push-btn" class="btn btn-white">儲存並立即測試發送</button>
           <button type="submit" class="btn btn-primary">儲存綁定</button>
         </div>
       </form>
     </div>
   </dialog>
 
-  <script src="/static/app.js?v=20261130_healing_v3" defer></script>
+  <script src="/static/app.js?v=20261203_stitch_v1" defer></script>
 </body>
 </html>
