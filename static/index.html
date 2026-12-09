@@ -12,7 +12,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600;700&family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..24,400..600,0..1,0&family=Noto+Sans+TC:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261203_stitch_v2" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261210_shadow_v1" />
 </head>
 <body>
   <!-- =================================================================== -->
@@ -415,9 +415,23 @@
           </div>
         </div>
 
-        <!-- Subpanel 2: Paper Betting Ledger -->
+        <!-- Subpanel 2: Paper Betting Ledger + Cross-Meeting Analytics & Shadow Portfolio -->
         <div id="subpanel-ledger" role="tabpanel" aria-labelledby="subtab-ledger" hidden="until-found">
           <div class="subpanel-stack">
+            <section class="cream-card shadow-analytics-card" id="hkjc-shadow-analytics-card" aria-labelledby="shadow-analytics-heading">
+              <div class="card-head">
+                <div class="card-head-title-row">
+                  <span class="material-symbols-outlined kpi-icon" aria-hidden="true">science</span>
+                  <h3 class="card-title" id="shadow-analytics-heading">跨賽日分池覆盤 &amp; Shadow 三軌對照</h3>
+                  <span class="badge badge-sage-soft mono-num" id="hkjc-gate-progress-badge">乾淨實盤 0/50 場</span>
+                </div>
+                <span class="badge badge-white mono-num" id="hkjc-retrain-status-badge">靜默 Shadow · Telegram 僅推主實盤</span>
+              </div>
+              <div id="hkjc-shadow-analytics-body">
+                <div class="empty-cell">正在載入跨賽日量化覆盤與 Shadow 三軌對照數據...</div>
+              </div>
+            </section>
+
             <section class="cream-card">
               <div class="card-head">
                 <div class="card-head-title-row">
@@ -560,6 +574,6 @@
     </div>
   </dialog>
 
-  <script src="/static/app.js?v=20261203_stitch_v2" defer></script>
+  <script src="/static/app.js?v=20261210_shadow_v1" defer></script>
 </body>
 </html>

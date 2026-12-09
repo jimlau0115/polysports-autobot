@@ -415,6 +415,7 @@
     renderExoticGrid(selectedRace);
     renderTripleTrio(hkjc.triple_trio);
     renderBetsSidebar(bets, selectedRace.race_id);
+    renderShadowAnalytics(hkjc.analytics || null);
     renderModelSidebar(mState, evolutions);
     renderTelegramSidebar(hkjc.telegram || {}, hkjc.telegram_logs || [], selectedRace, bets);
   }
@@ -1338,6 +1339,167 @@
         `;
       })
       .join("");
+  }
+
+  function renderShadowAnalytics(analytics) {
+    const bodyEl = $("hkjc-shadow-analytics-body");
+    const gateBadge = $("hkjc-gate-progress-badge");
+    const retBadge = $("hkjc-retrain-status-badge");
+    if (!bodyEl) return;
+
+    if (!analytics) {
+      bodyEl.innerHTML = `<div class="empty-cell">尚無跨賽日覆盤統計數據，待後端同步後自動顯示。</div>`;
+      return;
+    }
+
+    const gate = analytics.gate || {};
+    const cleanRaces = Number(analytics.clean_races_since_fix ?? 0);
+    const totalRaces = Number(analytics.total_settled_races_all_time ?? 0);
+    const targetRaces = Math.max(1, Number(gate.target_races ?? 50));
+    const targetBets = Number(gate.target_bets ?? 25);
+    const maxDdLimit = Number(gate.max_dd_pct ?? 25);
+    const pctProgress = Math.min(100, Math.round((cleanRaces / targetRaces) * 100));
+
+    const ret = analytics.rolling_retrain || {};
+    const cal = analytics.calibration || {};
+    const pAll = analytics.primary_all_time || {};
+    const pClean = analytics.primary_clean_window || {};
+    const pools = analytics.pool_breakdown || [];
+    const shadows = analytics.shadow_tracks || [];
+
+    if (gateBadge) {
+      gateBadge.textContent = `乾淨實盤 ${cleanRaces}/${targetRaces} 場 (${pctProgress}%)`;
+    }
+    if (retBadge) {
+      retBadge.textContent = `歸檔 ${Number(ret.archived_races ?? 0)} 場 · 增量樹 ${Number(ret.delta_trees ?? 0)} · 微調 ${Number(ret.micro_updates ?? 0)} 次`;
+    }
+
+    const fmtSignedPct = (v) => {
+      const n = Number(v ?? 0);
+      return `${n >= 0 ? "+" : ""}${n.toFixed(1)}%`;
+    };
+    const pnlCls = (v) => (Number(v ?? 0) > 0 ? "pnl-pos" : Number(v ?? 0) < 0 ? "pnl-neg" : "");
+
+    const kpiHtml = `
+      <div class="analytics-kpi-strip">
+        <div class="analytics-kpi-tile">
+          <div class="analytics-kpi-label">乾淨實盤晉升進度 (11/12欄修正後起算)</div>
+          <div class="analytics-kpi-value mono-num">${cleanRaces} / ${targetRaces} 場</div>
+          <div class="gate-progress-track" aria-hidden="true">
+            <div class="gate-progress-fill" style="width:${pctProgress}%"></div>
+          </div>
+          <div class="analytics-kpi-sub">晉升門檻：≥ ${targetBets} 注 · Max DD ≤ ${maxDdLimit}% · 全期已結算 ${totalRaces} 場</div>
+        </div>
+        <div class="analytics-kpi-tile">
+          <div class="analytics-kpi-label">主實盤 V3.7 全期真實損益 (${pAll.settled_bets ?? 0} 注)</div>
+          <div class="analytics-kpi-value mono-num ${pnlCls(pAll.net_pnl_hkd)}">${fmtHkd(pAll.net_pnl_hkd ?? 0, true)}</div>
+          <div class="analytics-kpi-sub mono-num">ROI ${fmtSignedPct(pAll.roi_pct)} · 勝率 ${Number(pAll.win_rate_pct ?? 0).toFixed(1)}% · Max DD ${Number(pAll.max_dd_pct ?? 0).toFixed(1)}%</div>
+        </div>
+        <div class="analytics-kpi-tile">
+          <div class="analytics-kpi-label">Benter 2.0 累計預測校準 (共 ${cal.races_learned ?? 0} 場)</div>
+          <div class="analytics-kpi-value mono-num">LL ${Number(cal.avg_ll_benter2 ?? 0).toFixed(4)}</div>
+          <div class="analytics-kpi-sub mono-num">基準 ${Number(cal.avg_ll_benter1 ?? 0).toFixed(4)} · 頭馬 ${Number(cal.top1_rate_pct ?? 0).toFixed(1)}% · 三甲 ${Number(cal.top3_rate_pct ?? 0).toFixed(1)}%</div>
+        </div>
+        <div class="analytics-kpi-tile">
+          <div class="analytics-kpi-label">滾動 GBDT 與對比基準本金</div>
+          <div class="analytics-kpi-value mono-num">${fmtHkd(gate.initial_shadow_bankroll_hkd ?? 2000)}</div>
+          <div class="analytics-kpi-sub mono-num">滾動訓練 ${Number(ret.rolled_races_cnt ?? 0)} 場 · Telegram 僅推主實盤</div>
+        </div>
+      </div>
+    `;
+
+    const allTrackRows = [
+      {
+        label: "主實盤 V3.7 (乾淨窗對照)",
+        desc: "0.25x Kelly · 熱門高勝率 · 現行鎖定標準",
+        is_primary: true,
+        status_label: "🔒 現行基準",
+        ...pClean,
+      },
+      ...shadows,
+    ];
+
+    const tableRowsHtml = allTrackRows
+      .map((tr) => {
+        const roiTxt = fmtSignedPct(tr.roi_pct);
+        const netTxt = fmtHkd(tr.net_pnl_hkd ?? 0, true);
+        const ddTxt = `${Number(tr.max_dd_pct ?? 0).toFixed(1)}%`;
+        const shTxt = Number(tr.sharpe_per_bet ?? 0).toFixed(2);
+        const stCls = tr.gate_passed
+          ? "badge-sage-soft"
+          : String(tr.status_label || "").includes("超標")
+          ? "badge-danger"
+          : tr.is_primary
+          ? "badge-recessed"
+          : "badge-white";
+        return `
+          <tr class="${tr.gate_passed ? "row-qualified" : ""}">
+            <th scope="row">
+              <div class="shadow-track-name">${escapeHtml(tr.label)}</div>
+              <div class="shadow-track-desc">${escapeHtml(tr.desc || "")}</div>
+            </th>
+            <td class="mono-num">${tr.settled_bets ?? 0} 注 (${tr.won_bets ?? 0} 勝)</td>
+            <td class="mono-num">${Number(tr.win_rate_pct ?? 0).toFixed(1)}%</td>
+            <td class="mono-num">${fmtHkd(tr.total_stake_hkd ?? 0)}</td>
+            <td class="mono-num"><strong class="${pnlCls(tr.net_pnl_hkd)}">${netTxt}</strong> <span class="${pnlCls(tr.roi_pct)}">(${roiTxt})</span></td>
+            <td class="mono-num">${ddTxt}</td>
+            <td class="mono-num">${shTxt}</td>
+            <td><span class="badge ${stCls}">${escapeHtml(tr.status_label || "觀察中")}</span></td>
+          </tr>
+        `;
+      })
+      .join("");
+
+    const tableHtml = `
+      <div tabindex="0" role="region" aria-labelledby="shadow-compare-caption" class="shadow-table-wrapper">
+        <table class="shadow-compare-table">
+          <caption id="shadow-compare-caption" class="sr-only">主實盤 V3.7 與靜默三軌 Shadow 策略乾淨實盤窗口表現對照表</caption>
+          <thead>
+            <tr>
+              <th scope="col">策略軌道</th>
+              <th scope="col">已結算 / 勝場</th>
+              <th scope="col">勝率</th>
+              <th scope="col">總投入</th>
+              <th scope="col">淨損益 &amp; ROI</th>
+              <th scope="col">最大回撤</th>
+              <th scope="col">單注 Sharpe</th>
+              <th scope="col">晉升門檻狀態</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${tableRowsHtml}
+          </tbody>
+        </table>
+      </div>
+    `;
+
+    const poolChipsHtml = pools
+      .map((p) => {
+        const hasBets = Number(p.settled_bets ?? 0) > 0;
+        const pPnl = Number(p.net_pnl_hkd ?? 0);
+        const pRoi = fmtSignedPct(p.roi_pct);
+        return `
+          <div class="pool-stat-chip ${hasBets ? "" : "is-empty"}">
+            <div class="pool-stat-head">
+              <span class="pool-stat-name">${escapeHtml(p.pool_label)}</span>
+              <span class="mono-num text-muted">${p.won_bets ?? 0}/${p.settled_bets ?? 0}</span>
+            </div>
+            <div class="pool-stat-val mono-num ${hasBets ? pnlCls(pPnl) : "text-muted"}">
+              ${hasBets ? `${fmtHkd(pPnl, true)} (${pRoi})` : "暫無已結算注單"}
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+
+    bodyEl.innerHTML = `
+      ${kpiHtml}
+      ${tableHtml}
+      <div class="pool-breakdown-section">
+        <div class="res-subsection-title" style="margin-bottom:8px;">主實盤 V3.7 跨賽日分池累計損益明細</div>
+        <div class="pool-breakdown-strip">${poolChipsHtml}</div>
+      </div>
+    `;
   }
 
   function renderModelSidebar(mState, evolutions) {

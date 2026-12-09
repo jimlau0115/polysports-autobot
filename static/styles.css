@@ -2651,6 +2651,232 @@ dialog::backdrop {
   }
 }
 
+/* ===================================================================== */
+/* CROSS-MEETING ANALYTICS & SILENT 3-TRACK SHADOW PORTFOLIO             */
+/* ===================================================================== */
+.shadow-analytics-card {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.analytics-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.analytics-kpi-tile {
+  background: var(--surface-pure);
+  border-radius: 16px;
+  padding: 14px 16px;
+  box-shadow: var(--shadow-nested);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.analytics-kpi-label {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--on-surface-variant);
+}
+
+.analytics-kpi-value {
+  font-size: 17px;
+  font-weight: 800;
+  color: var(--on-surface);
+  letter-spacing: -0.02em;
+}
+
+.analytics-kpi-sub {
+  font-size: 11px;
+  color: var(--on-surface-variant);
+  line-height: 1.45;
+}
+
+.gate-progress-track {
+  inline-size: 100%;
+  block-size: 7px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-container);
+  overflow: hidden;
+  box-shadow: inset 0 1px 2px rgba(44, 48, 46, 0.08);
+}
+
+.gate-progress-fill {
+  block-size: 100%;
+  border-radius: var(--radius-pill);
+  background: linear-gradient(90deg, var(--primary) 0%, #6a9c84 100%);
+  transition: width 260ms ease;
+}
+
+.shadow-table-wrapper {
+  overflow: auto;
+  max-inline-size: 100%;
+  container-type: inline-size;
+  padding-inline: 2px;
+}
+
+.shadow-compare-table {
+  border-collapse: separate;
+  border-spacing: 0 7px;
+  inline-size: 100%;
+  --s-label-2: "已結算 / 勝場";
+  --s-label-3: "勝率";
+  --s-label-4: "總投入";
+  --s-label-5: "淨損益 & ROI";
+  --s-label-6: "最大回撤";
+  --s-label-7: "單注 Sharpe";
+  --s-label-8: "晉升門檻狀態";
+}
+
+.shadow-compare-table thead th {
+  padding: 4px 11px 8px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--on-surface-variant);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.shadow-compare-table tbody th,
+.shadow-compare-table tbody td {
+  padding: 11px;
+  background: rgba(252, 251, 248, 0.78);
+  text-align: left;
+  vertical-align: middle;
+  font-size: 12.5px;
+  color: var(--on-surface);
+}
+
+.shadow-compare-table tbody th {
+  position: sticky;
+  inset-inline-start: 0;
+  z-index: 1;
+  border-start-start-radius: 14px;
+  border-end-start-radius: 14px;
+  min-inline-size: 185px;
+}
+
+.shadow-compare-table tbody td:last-child {
+  border-start-end-radius: 14px;
+  border-end-end-radius: 14px;
+  white-space: nowrap;
+}
+
+.shadow-track-name {
+  font-weight: 800;
+  font-size: 13px;
+  color: var(--on-surface);
+}
+
+.shadow-track-desc {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--on-surface-variant);
+  margin-top: 2px;
+}
+
+.pool-breakdown-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.pool-stat-chip {
+  background: var(--surface-pure);
+  border-radius: 14px;
+  padding: 11px 13px;
+  box-shadow: var(--shadow-nested);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pool-stat-chip.is-empty {
+  opacity: 0.72;
+}
+
+.pool-stat-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+.pool-stat-name {
+  color: var(--on-surface);
+}
+
+.pool-stat-val {
+  font-size: 13px;
+  font-weight: 800;
+}
+
+@container (width < 660px) {
+  .shadow-compare-table,
+  .shadow-compare-table thead,
+  .shadow-compare-table tbody,
+  .shadow-compare-table tr,
+  .shadow-compare-table th,
+  .shadow-compare-table td {
+    display: block;
+  }
+
+  .shadow-compare-table thead {
+    display: none;
+  }
+
+  .shadow-compare-table tr {
+    margin-block-end: 10px;
+    border-radius: 16px;
+    overflow: hidden;
+    background: var(--surface-pure);
+    box-shadow: var(--shadow-nested);
+  }
+
+  .shadow-compare-table tbody th {
+    position: sticky;
+    inset-block-start: 0;
+    border-radius: 0;
+    background: var(--surface-container);
+  }
+
+  .shadow-compare-table tbody td {
+    border-radius: 0;
+    background: transparent;
+    border-top: 1px solid var(--hairline);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .shadow-compare-table td:nth-child(2)::before { content: var(--s-label-2); font-size: 11px; color: var(--on-surface-variant); font-weight: 600; }
+  .shadow-compare-table td:nth-child(3)::before { content: var(--s-label-3); font-size: 11px; color: var(--on-surface-variant); font-weight: 600; }
+  .shadow-compare-table td:nth-child(4)::before { content: var(--s-label-4); font-size: 11px; color: var(--on-surface-variant); font-weight: 600; }
+  .shadow-compare-table td:nth-child(5)::before { content: var(--s-label-5); font-size: 11px; color: var(--on-surface-variant); font-weight: 600; }
+  .shadow-compare-table td:nth-child(6)::before { content: var(--s-label-6); font-size: 11px; color: var(--on-surface-variant); font-weight: 600; }
+  .shadow-compare-table td:nth-child(7)::before { content: var(--s-label-7); font-size: 11px; color: var(--on-surface-variant); font-weight: 600; }
+  .shadow-compare-table td:nth-child(8)::before { content: var(--s-label-8); font-size: 11px; color: var(--on-surface-variant); font-weight: 600; }
+}
+
+@media (max-width: 960px) {
+  .analytics-kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 767px) {
+  .analytics-kpi-strip,
+  .pool-breakdown-strip {
+    grid-template-columns: 1fr;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

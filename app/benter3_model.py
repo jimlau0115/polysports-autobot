@@ -1405,6 +1405,7 @@ def optimize_portfolio_kelly(
     kelly_frac: float,
     max_race_budget: float,
     min_bet_unit: float = 10.0,
+    small_bankroll_floor_trigger: Optional[float] = None,
 ) -> List[float]:
     """
     Simultaneous Multi-Pool Portfolio Kelly Optimizer over 20,000 exact Monte Carlo rank paths (c1, c2, c3).
@@ -1511,10 +1512,35 @@ def optimize_portfolio_kelly(
         budget_scale = max_race_budget / total_raw
         raw_stakes = [s * budget_scale for s in raw_stakes]
 
-    stakes = [
-        round(s, -1) if round(s, -1) >= min_bet_unit else 0.0
-        for s in raw_stakes
-    ]
+    stakes: List[float] = []
+    promoted_flags: List[bool] = []
+    for s in raw_stakes:
+        rounded = round(s, -1)
+        if rounded >= min_bet_unit:
+            stakes.append(rounded)
+            promoted_flags.append(False)
+        elif (
+            small_bankroll_floor_trigger is not None
+            and bankroll < 10000.0
+            and s >= float(small_bankroll_floor_trigger)
+        ):
+            stakes.append(min_bet_unit)
+            promoted_flags.append(True)
+        else:
+            stakes.append(0.0)
+            promoted_flags.append(False)
+
+    # Drop promoted small-bankroll floor bets in ascending raw-stake order first if total exceeds race budget
+    if sum(stakes) > max_race_budget > 0.0 and any(promoted_flags):
+        promo_indices = sorted(
+            [i for i, is_p in enumerate(promoted_flags) if is_p],
+            key=lambda i: raw_stakes[i],
+        )
+        for idx_p in promo_indices:
+            if sum(stakes) <= max_race_budget:
+                break
+            stakes[idx_p] = 0.0
+
     # Trim residual rounding overflow (>= 10 HKD above max_race_budget) from largest tickets smoothly
     overflow = sum(stakes) - max_race_budget
     if overflow > 0.0:

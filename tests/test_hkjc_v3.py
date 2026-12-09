@@ -27,7 +27,12 @@ from app.benter3_model import (
     scale_early_split_diff,
 )
 from app.database import Database
-from app.hkjc_engine import DEFAULT_MODEL_STATE, HkjcQuantEngine
+from app.hkjc_engine import (
+    DEFAULT_MODEL_STATE,
+    HkjcQuantEngine,
+    _is_valid_in_running_str,
+    _parse_local_results_perf_table,
+)
 
 
 class TestHkjcQuantV3(unittest.TestCase):
@@ -334,6 +339,206 @@ class TestHkjcQuantV3(unittest.TestCase):
             self.assertGreaterEqual(len(placed), 1)
             self.assertEqual(placed[0]["trigger_source"], "AUTO_KELLY")
             self.assertEqual(eng.auto_place_paper_bets_for_open_races(), [])
+
+    def test_local_results_11col_and_12col_parser_and_cleanup(self):
+        self.assertTrue(_is_valid_in_running_str("6 7 1"))
+        self.assertFalse(_is_valid_in_running_str("1:10.48"))
+        self.assertFalse(_is_valid_in_running_str("69.50"))
+
+        html_11 = """
+        <table><tbody class="f_fs12">
+          <tr>
+            <td>1</td><td>1</td><td>領航多福 (L201)</td><td>艾道拿</td><td>鄭俊偉</td>
+            <td>135</td><td>1055</td><td>7</td><td>---</td><td>1:10.48</td><td>3.3</td>
+          </tr>
+        </tbody></table>
+        """
+        p11 = _parse_local_results_perf_table(html_11)
+        self.assertEqual(p11[1]["in_running"], "")
+        self.assertEqual(p11[1]["finish_time"], "1:10.48")
+        self.assertEqual(p11[1]["final_win_odds"], "3.3")
+        self.assertEqual(p11[1]["beaten_margin"], "---")
+
+        html_12 = """
+        <table><tbody class="f_fs12">
+          <tr>
+            <td>1</td><td>1</td><td>領航多福 (L201)</td><td>艾道拿</td><td>鄭俊偉</td>
+            <td>135</td><td>1055</td><td>7</td><td>---</td><td>6 7 1</td><td>1:10.48</td><td>3.3</td>
+          </tr>
+        </tbody></table>
+        """
+        p12 = _parse_local_results_perf_table(html_12)
+        self.assertEqual(p12[1]["in_running"], "6 7 1")
+        self.assertEqual(p12[1]["finish_time"], "1:10.48")
+        self.assertEqual(p12[1]["final_win_odds"], "3.3")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(os.path.join(tmp, "cleanup.db"))
+            eng0 = HkjcQuantEngine(db)
+            with db._connect() as conn:
+                conn.execute("DELETE FROM settings WHERE key = 'hkjc_migrated_lr_inrunning_v1'")
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO hkjc_horse_incidents (
+                        horse_code, horse_name, last_race_date, last_race_no,
+                        incident_text, nlp_label, censored_boost, in_running_style, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    ("H999", "舊污染馬", "2026-12-06", 1, "直路嚴重受困", "BLOCKED", 0.25, "LEADER", "2026-12-06T09:00:00Z"),
+                )
+
+            eng1 = HkjcQuantEngine(db)
+            with db._connect() as conn:
+                row1 = conn.execute("SELECT in_running_style, censored_boost FROM hkjc_horse_incidents WHERE horse_code = 'H999'").fetchone()
+            self.assertEqual(row1["in_running_style"], "")
+            self.assertAlmostEqual(float(row1["censored_boost"]), 0.25, places=5)
+
+            # Verify one-time idempotence: subsequent updates are preserved across restarts
+            with db._connect() as conn:
+                conn.execute("UPDATE hkjc_horse_incidents SET in_running_style = 'CLOSER' WHERE horse_code = 'H999'")
+            _ = HkjcQuantEngine(db)
+            with db._connect() as conn:
+                row2 = conn.execute("SELECT in_running_style FROM hkjc_horse_incidents WHERE horse_code = 'H999'").fetchone()
+            self.assertEqual(row2["in_running_style"], "CLOSER")
+
+            # Verify backfill repairs poisoned settled payload when 12-col lr_cache arrives
+            race_obj = {"race_id": "HKJC-2026-12-09-HV-R1", "race_no": 1, "runners": [{"horse_no": 1, "horse_code": "L201"}]}
+            settled_payload = {
+                "full_order": [{"position": 1, "horse_no": 1, "horse_name_ch": "領航多福", "in_running": "1:10.48", "finish_time_sec": "3.3", "actual_style": "LEADER"}]
+            }
+            lr_cache = {
+                "perf_by_no": {"1": {"position": 1, "in_running": "9 8 1", "finish_time": "1:10.48", "beaten_margin": "---"}},
+                "incidents_by_no": {},
+                "sectional_times": ["23.5", "22.9", "24.08"],
+            }
+            eng1._backfill_settled_race_from_lr_cache(race_obj, settled_payload, lr_cache)
+            self.assertEqual(settled_payload["full_order"][0]["in_running"], "9 8 1")
+            self.assertEqual(settled_payload["full_order"][0]["finish_time_sec"], "1:10.48")
+            self.assertEqual(settled_payload["full_order"][0]["actual_style"], "CLOSER")
+
+    def test_shadow_three_tracks_placement_settlement_and_analytics_gate(self):
+        # 1. Small-bankroll floor promotion vs default 0.0 vs large bankroll proportional Kelly
+        mc_flr = run_heteroscedastic_monte_carlo(
+            "MC_FLR",
+            list(range(1, 9)),
+            [0.133, 0.247, 0.18, 0.14, 0.10, 0.08, 0.07, 0.05],
+            [1.0] * 8,
+            return_paths=True,
+        )
+        cand_flr = [{"pool_type": "WIN", "selection_key": "1", "odds": 8.0, "cap_hkd": 300.0, "pool_mult": 1.0}]
+        st_default = optimize_portfolio_kelly(mc_flr["mc_paths"], cand_flr, bankroll=2000.0, kelly_frac=0.25, max_race_budget=160.0)
+        st_promoted = optimize_portfolio_kelly(mc_flr["mc_paths"], cand_flr, bankroll=2000.0, kelly_frac=0.25, max_race_budget=160.0, small_bankroll_floor_trigger=2.5)
+        st_large = optimize_portfolio_kelly(mc_flr["mc_paths"], cand_flr, bankroll=20000.0, kelly_frac=0.25, max_race_budget=1600.0, small_bankroll_floor_trigger=2.5)
+        self.assertEqual(st_default[0], 0.0)
+        self.assertEqual(st_promoted[0], 10.0)
+        self.assertGreaterEqual(st_large[0], 40.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(os.path.join(tmp, "shadow.db"))
+            eng = HkjcQuantEngine(db)
+            eng.update_bankroll_hkd(2000.0)
+            eng.meeting_info = {"date": "2026-12-09", "venue_code": "HV", "is_local_hk": True}
+
+            post_iso = (datetime.now(timezone.utc) + timedelta(minutes=3.5)).isoformat()
+            race = {
+                "race_id": "HKJC-2026-12-09-HV-R1",
+                "race_no": 1,
+                "race_name": "Shadow 測試讓賽",
+                "scheduled_time": "19:15",
+                "post_time_iso": post_iso,
+                "venue_code": "HV",
+                "surface": "草地 B 賽道",
+                "going": "好地",
+                "distance_m": 1200,
+                "race_class": "第四班",
+                "status": "BETTING_OPEN",
+                "hkjc_status": "DECLARED",
+                "has_live_odds": True,
+                "runners": [
+                    {
+                        "horse_no": i + 1,
+                        "horse_code": f"S{i}",
+                        "horse_name": f"ShadowRunner {i + 1}",
+                        "horse_name_ch": f"影子馬{i + 1}",
+                        "jockey": "潘頓" if i == 0 else f"騎師{i}",
+                        "trainer": "蔡約翰" if i == 0 else f"練馬師{i}",
+                        "draw": i + 1,
+                        "weight_lbs": 126,
+                        "allowance_lbs": 0,
+                        "rating": 55,
+                        "rating_delta": 0,
+                        "body_weight": 1100,
+                        "body_weight_delta": 0,
+                        "recent_positions": [1, 2, 3],
+                        "form_score": 0.5,
+                        "best_time_sec": 69.5,
+                        "best_time_str": "1.09.50",
+                        "days_since_last": 14,
+                        "gear_info": "B",
+                        "style_code": "ON_PACE",
+                        "style_label": "守好位",
+                        "gate_speed": 75,
+                        "sigma_hetero": 0.9,
+                        "censored_boost": 0.0,
+                        "trial_edge": 0.0,
+                        "intent_score": 0.1,
+                        "intent_label": "常規",
+                        "market_win_odds": 3.5 + i * 2.5,
+                        "market_place_odds": 1.6 + i * 0.4,
+                        "win_odds_drop_pct": 0.0,
+                        "pla_odds_drop_pct": 0.0,
+                        "qin_marginal_prob": 0.1,
+                        "odds_velocity": 0.0,
+                        "import_type": "PP",
+                    }
+                    for i in range(7)
+                ],
+                "_qin_odds_map": {"1-2": 14.0},
+                "_qpl_odds_map": {"1-2": 3.1},
+            }
+            eng._evaluate_race_models(race, eng.get_model_state(), eng.get_config())
+            # Force clear WIN small-edge candidate (triggers floor on S1/S2/S3) and QIN > QPL pair value for S3
+            race["runners"][0]["benter2_prob"] = 0.24
+            race["runners"][0]["market_win_odds"] = 4.6
+            race["runners"][0]["predicted_closing_odds"] = 4.6
+            race["runners"][0]["win_ev_pct"] = 10.4
+            race["_qin_prob_map"]["1-2"] = 0.105
+            race["_qin_odds_map"]["1-2"] = 14.0
+            race["_qpl_prob_map"]["1-2"] = 0.36
+            race["_qpl_odds_map"]["1-2"] = 3.05
+
+            eng.races = [race]
+            inserted = eng._place_shadow_bets_for_single_race(race, eng.get_config())
+            self.assertGreaterEqual(inserted, 3)
+
+            with db._connect() as conn:
+                paper_cnt = conn.execute("SELECT COUNT(*) AS c FROM hkjc_paper_bets").fetchone()["c"]
+                s3_ex = [
+                    r["pool_type"]
+                    for r in conn.execute(
+                        "SELECT pool_type FROM hkjc_shadow_bets WHERE strategy_id = 'S3_CORE175_EV_PAIR' AND pool_type IN ('QUINELLA', 'PLACE_QUINELLA')"
+                    ).fetchall()
+                ]
+            self.assertEqual(paper_cnt, 0)
+            self.assertIn("QUINELLA", s3_ex)
+
+            for idx, ru in enumerate(race["runners"]):
+                ru["_actual_final_pos"] = idx + 1
+            race["_official_divs_raw"] = {
+                "WIN": [{"winComb": "1", "div": "46.0"}],
+                "QIN": [{"winComb": "1,2", "div": "140.0"}],
+            }
+            eng.settle_race_and_evolve(race["race_id"], defer_retrain=True)
+
+            st = eng.get_state()
+            an = st["analytics"]
+            self.assertGreaterEqual(an["clean_races_since_fix"], 1)
+            self.assertEqual(an["gate"]["target_races"], 50)
+            self.assertEqual(an["gate"]["target_bets"], 25)
+            self.assertEqual(an["gate"]["max_dd_pct"], 25.0)
+            self.assertEqual(len(an["shadow_tracks"]), 3)
+            self.assertTrue(all(t["settled_bets"] >= 1 for t in an["shadow_tracks"]))
+            self.assertEqual(len(an["pool_breakdown"]), 6)
 
 
 if __name__ == "__main__":

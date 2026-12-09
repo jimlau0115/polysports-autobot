@@ -500,6 +500,167 @@ def _parse_time_to_seconds(t_str: str) -> Optional[float]:
     return None
 
 
+def _is_valid_in_running_str(s: str) -> bool:
+    """Returns True only for HKJC sectional position strings like '6 7 1', rejecting clock times like '1:10.48'."""
+    val = str(s or "").strip()
+    return bool(val and ":" not in val and "." not in val and re.fullmatch(r"\d+(?:\s+\d+)*", val))
+
+
+def _parse_local_results_perf_table(html: str) -> Dict[int, Dict[str, Any]]:
+    """
+    Parses HKJC LocalResults.aspx finishing table defensively across both 11-column initial layouts
+    (no in_running column yet) and 12-column full layouts (with in_running before finish_time).
+    """
+    perf_by_no: Dict[int, Dict[str, Any]] = {}
+    m_perf = re.search(r"<tbody class=\"f_fs12[^>]*>(.*?)</tbody>", html, re.S)
+    if not m_perf:
+        return perf_by_no
+    for rw in re.findall(r"<tr[^>]*>(.*?)</tr>", m_perf.group(1), re.S):
+        cols = [_strip_html(c) for c in re.findall(r"<td[^>]*>(.*?)</td>", rw, re.S)]
+        if len(cols) >= 10 and cols[1].isdigit():
+            h_no = int(cols[1])
+            pos_str = cols[0].strip()
+            pos_num = int(re.search(r"\d+", pos_str).group(0)) if re.search(r"\d+", pos_str) else 99
+            beaten_margin = cols[8] if len(cols) > 8 else ""
+            tail = cols[9:]
+            fin_idx = next((idx for idx, c in enumerate(tail) if re.fullmatch(r"\d+:\d{2}\.\d{2}", c.strip())), None)
+            finish_time = ""
+            in_running = ""
+            final_win_odds = ""
+            if fin_idx is not None:
+                finish_time = tail[fin_idx].strip()
+                if fin_idx > 0 and _is_valid_in_running_str(tail[fin_idx - 1]):
+                    in_running = tail[fin_idx - 1].strip()
+                if fin_idx + 1 < len(tail):
+                    cand_odds = tail[fin_idx + 1].strip()
+                    if re.fullmatch(r"\d+(?:\.\d+)?", cand_odds):
+                        final_win_odds = cand_odds
+            else:
+                for c in tail:
+                    cs = c.strip()
+                    if _is_valid_in_running_str(cs) and " " in cs:
+                        in_running = cs
+                        break
+            perf_by_no[h_no] = {
+                "position": pos_num,
+                "position_raw": pos_str,
+                "beaten_margin": beaten_margin,
+                "in_running": in_running,
+                "finish_time": finish_time,
+                "final_win_odds": final_win_odds,
+            }
+    return perf_by_no
+
+
+def _evaluate_bet_payout(
+    pool_type: str,
+    selection_key: str,
+    stake_hkd: float,
+    active_horse_nos: Set[int],
+    outcome: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Evaluates official HKJC dividend settlement (per $10 unit), dead-heats & scratching refunds."""
+    sel_nos = [int(x) for x in re.split(r"[-,>]", str(selection_key or "")) if x.isdigit()]
+    if any(h_no not in active_horse_nos for h_no in sel_nos):
+        return {
+            "status": "REFUNDED",
+            "settled_dividend_per_10": 10.0,
+            "payout_hkd": stake_hkd,
+            "net_pnl_hkd": 0.0,
+        }
+
+    winner_no = outcome["winner_no"]
+    second_no = outcome["second_no"]
+    third_no = outcome["third_no"]
+    top2_key = f"{min(winner_no, second_no)}-{max(winner_no, second_no)}"
+    win_keys = set(outcome.get("win_keys") or {str(winner_no)})
+    pq_keys = set(
+        outcome.get("pq_keys")
+        or {
+            f"{min(winner_no, second_no)}-{max(winner_no, second_no)}",
+            f"{min(winner_no, third_no)}-{max(winner_no, third_no)}",
+            f"{min(second_no, third_no)}-{max(second_no, third_no)}",
+        }
+    )
+    qin_keys = set(outcome.get("qin_keys") or {top2_key})
+    fct_keys = set(outcome.get("fct_keys") or {f"{winner_no}>{second_no}"})
+    trio_sorted_top3 = sorted((winner_no, second_no, third_no))
+    trio_default_key = f"{trio_sorted_top3[0]}-{trio_sorted_top3[1]}-{trio_sorted_top3[2]}"
+    tri_keys = set(outcome.get("tri_keys") or {trio_default_key})
+    dividends = outcome["dividends"]
+
+    win_map = dividends.get("WIN_MAP") or {str(winner_no): dividends["WIN"]["dividend_per_10"]}
+    qin_map = dividends.get("QUINELLA_MAP") or {top2_key: dividends["QUINELLA"]["dividend_per_10"]}
+    fct_default_key = f"{winner_no}>{second_no}"
+    fct_map = dividends.get("FORECAST_MAP") or {
+        fct_default_key: (dividends.get("FORECAST") or {}).get("dividend_per_10", 0.0)
+    }
+    tri_map = dividends.get("TRIO_MAP") or {
+        trio_default_key: (dividends.get("TRIO") or {}).get("dividend_per_10", 0.0)
+    }
+
+    won = False
+    div_per_10 = 0.0
+    if pool_type == "WIN" and str(int(selection_key)) in win_keys:
+        won = True
+        div_per_10 = _parse_div_float(win_map.get(str(int(selection_key))), dividends["WIN"]["dividend_per_10"])
+    elif pool_type == "PLACE" and str(int(selection_key)) in dividends["PLACE"]:
+        won = True
+        div_per_10 = _parse_div_float(dividends["PLACE"].get(str(int(selection_key))), 15.0)
+    elif pool_type == "QUINELLA" and selection_key in qin_keys:
+        won = True
+        div_per_10 = _parse_div_float(qin_map.get(selection_key), dividends["QUINELLA"]["dividend_per_10"])
+    elif pool_type == "PLACE_QUINELLA" and selection_key in dividends["PLACE_QUINELLA"] and selection_key in pq_keys:
+        won = True
+        div_per_10 = _parse_div_float(dividends["PLACE_QUINELLA"].get(selection_key), 25.0)
+    elif pool_type == "FORECAST" and selection_key in fct_keys:
+        won = True
+        div_per_10 = _parse_div_float(fct_map.get(selection_key), (dividends.get("FORECAST") or {}).get("dividend_per_10", 0.0))
+    elif pool_type == "TRIO" and selection_key in tri_keys:
+        won = True
+        div_per_10 = _parse_div_float(tri_map.get(selection_key), (dividends.get("TRIO") or {}).get("dividend_per_10", 0.0))
+
+    payout = round(stake_hkd * (div_per_10 / 10.0), 2) if won else 0.0
+    net_pnl = round(payout - stake_hkd, 2)
+    return {
+        "status": "WON" if won else "LOST",
+        "settled_dividend_per_10": div_per_10,
+        "payout_hkd": payout,
+        "net_pnl_hkd": net_pnl,
+    }
+
+
+SHADOW_STRATEGY_SPECS: List[Dict[str, Any]] = [
+    {
+        "strategy_id": "S1_FLOOR10",
+        "label": "S1 保底穩健軌",
+        "desc": "0.25x Kelly · 小本金達 HK$2.5 進位 HK$10",
+        "kelly_fraction": 0.25,
+        "floor_trigger": 2.5,
+        "ev_pair_mode": False,
+        "satellite_min_ev": 18.0,
+    },
+    {
+        "strategy_id": "S2_KELLY35",
+        "label": "S2 積極複利軌",
+        "desc": "0.35x Kelly · 小本金達 HK$3.0 進位 HK$10",
+        "kelly_fraction": 0.35,
+        "floor_trigger": 3.0,
+        "ev_pair_mode": False,
+        "satellite_min_ev": 18.0,
+    },
+    {
+        "strategy_id": "S3_CORE175_EV_PAIR",
+        "label": "S3 低抽水擇優軌",
+        "desc": "17.5%核心池 · QIN/QPL依EV擇優 · 衛星EV≥22%",
+        "kelly_fraction": 0.25,
+        "floor_trigger": 2.5,
+        "ev_pair_mode": True,
+        "satellite_min_ev": 22.0,
+    },
+]
+
+
 def _compute_minutes_to_post(post_time_iso: str) -> Optional[float]:
     """Computes minutes remaining until race postTime in Hong Kong Time (UTC+8)."""
     if not post_time_iso:
@@ -1142,6 +1303,34 @@ class HkjcQuantEngine:
                     UNIQUE(race_id, horse_no)
                 );
                 CREATE INDEX IF NOT EXISTS idx_hkjc_archive_date ON hkjc_prerace_feature_archive(meeting_date, race_no);
+
+                CREATE TABLE IF NOT EXISTS hkjc_shadow_bets (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    strategy_id TEXT NOT NULL,
+                    strategy_label TEXT NOT NULL,
+                    race_id TEXT NOT NULL,
+                    race_no INTEGER NOT NULL,
+                    race_name TEXT NOT NULL,
+                    pool_type TEXT NOT NULL,
+                    selection_key TEXT NOT NULL,
+                    selection_label TEXT NOT NULL,
+                    model_version TEXT NOT NULL,
+                    benter1_prob REAL NOT NULL,
+                    benter2_prob REAL NOT NULL,
+                    market_odds REAL NOT NULL,
+                    expected_value_pct REAL NOT NULL,
+                    kelly_fraction_used REAL NOT NULL,
+                    stake_hkd REAL NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'OPEN', -- OPEN, WON, LOST, REFUNDED
+                    settled_dividend_per_10 REAL DEFAULT 0.0,
+                    payout_hkd REAL DEFAULT 0.0,
+                    net_pnl_hkd REAL DEFAULT 0.0,
+                    rationale TEXT DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    settled_at TEXT,
+                    UNIQUE(strategy_id, race_id, pool_type, selection_key)
+                );
+                CREATE INDEX IF NOT EXISTS idx_hkjc_shadow_strat_race ON hkjc_shadow_bets(strategy_id, race_id);
                 """
             )
             # Pre-seed hkjc_live_cache and hkjc_horse_incidents from bundled snapshot on fresh cloud volume
@@ -1230,6 +1419,35 @@ class HkjcQuantEngine:
                 except Exception:
                     pass
 
+            # One-time non-destructive cleanup of poisoned in_running_style from prior 11/12-col LocalResults offset
+            if not conn.execute("SELECT 1 FROM settings WHERE key = 'hkjc_migrated_lr_inrunning_v1'").fetchone():
+                conn.execute("UPDATE hkjc_horse_incidents SET in_running_style = ''")
+                conn.execute(
+                    "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
+                    ("hkjc_migrated_lr_inrunning_v1", utc_now_iso(), utc_now_iso()),
+                )
+
+            if not conn.execute("SELECT 1 FROM settings WHERE key = 'hkjc_shadow_baseline_meta'").fetchone():
+                cfg_row = conn.execute("SELECT value FROM settings WHERE key = 'hkjc_config'").fetchone()
+                cfg_data = json.loads(cfg_row["value"]) if cfg_row else {}
+                init_bk_val = float(cfg_data.get("initial_bankroll_hkd", 2000.0))
+                pnl_row = conn.execute(
+                    "SELECT COALESCE(SUM(CASE WHEN status IN ('WON', 'LOST') THEN net_pnl_hkd ELSE 0.0 END), 0.0) AS pnl FROM hkjc_paper_bets"
+                ).fetchone()
+                curr_eq_val = init_bk_val + float((pnl_row["pnl"] if pnl_row else 0.0) or 0.0)
+                now_ts = utc_now_iso()
+                baseline_meta = {
+                    "clean_start_ts": now_ts,
+                    "initial_shadow_bankroll_hkd": round(max(1000.0, curr_eq_val), 2),
+                    "gate_min_clean_races": 50,
+                    "gate_min_bets": 25,
+                    "gate_max_dd_pct": 25.0,
+                }
+                conn.execute(
+                    "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
+                    ("hkjc_shadow_baseline_meta", json.dumps(baseline_meta), now_ts),
+                )
+
     def get_config(self) -> Dict[str, Any]:
         with self.db._connect() as conn:
             row = conn.execute("SELECT value FROM settings WHERE key = 'hkjc_config'").fetchone()
@@ -1268,6 +1486,21 @@ class HkjcQuantEngine:
             ).fetchone()
             realized_pnl = float(row["realized_pnl"] or 0.0)
         new_initial_bk = max(100.0, round(target_equity - realized_pnl, 2))
+        with self.db._connect() as conn:
+            sh_cnt = int(conn.execute("SELECT COUNT(*) AS c FROM hkjc_shadow_bets").fetchone()["c"] or 0)
+            if sh_cnt == 0:
+                meta_row = conn.execute("SELECT value FROM settings WHERE key = 'hkjc_shadow_baseline_meta'").fetchone()
+                meta = json.loads(meta_row["value"]) if meta_row else {
+                    "clean_start_ts": utc_now_iso(),
+                    "gate_min_clean_races": 50,
+                    "gate_min_bets": 25,
+                    "gate_max_dd_pct": 25.0,
+                }
+                meta["initial_shadow_bankroll_hkd"] = round(max(1000.0, target_equity), 2)
+                conn.execute(
+                    "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
+                    ("hkjc_shadow_baseline_meta", json.dumps(meta), utc_now_iso()),
+                )
         return self.update_config({"initial_bankroll_hkd": new_initial_bk})
 
     def get_model_state(self) -> Dict[str, Any]:
@@ -1458,6 +1691,7 @@ class HkjcQuantEngine:
                             tw_tasks.append(self._fetch_and_cache_trackwork(session, r_no, tw_cache_key))
                         lr_cache_key = f"lr_{m_date}_{venue}_{r_no}"
                         existing_lr = self._get_cache(lr_cache_key)
+                        lr_age = now_ep_sync - float((existing_lr or {}).get("_fetched_ts") or 0.0)
                         if gr.get("status") in ("RESULT", "INTERIM", "CLOSED") and (
                             force_refresh_cards
                             or not existing_lr
@@ -1465,6 +1699,7 @@ class HkjcQuantEngine:
                             or not existing_lr.get("incidents_by_no")
                             or not existing_lr.get("parsed_divs")
                             or not existing_lr.get("runner_sectionals")
+                            or (not existing_lr.get("has_in_running") and lr_age > 60.0)
                         ):
                             lr_tasks.append(self._fetch_and_cache_local_results(session, slash_date, venue, r_no, lr_cache_key))
 
@@ -1879,24 +2114,8 @@ class HkjcQuantEngine:
         if m_sec:
             sec_times = re.findall(r"\b\d{2}\.\d{2}\b", _strip_html(m_sec.group(0)))
 
-        # Extract runner finishing details (Result Table 2)
-        perf_by_no: Dict[int, Dict[str, Any]] = {}
-        m_perf = re.search(r"<tbody class=\"f_fs12[^>]*>(.*?)</tbody>", html, re.S)
-        if m_perf:
-            for rw in re.findall(r"<tr[^>]*>(.*?)</tr>", m_perf.group(1), re.S):
-                cols = [_strip_html(c) for c in re.findall(r"<td[^>]*>(.*?)</td>", rw, re.S)]
-                if len(cols) >= 11 and cols[1].isdigit():
-                    h_no = int(cols[1])
-                    pos_str = cols[0].strip()
-                    pos_num = int(re.search(r"\d+", pos_str).group(0)) if re.search(r"\d+", pos_str) else 99
-                    perf_by_no[h_no] = {
-                        "position": pos_num,
-                        "position_raw": pos_str,
-                        "beaten_margin": cols[8],
-                        "in_running": cols[9],
-                        "finish_time": cols[10],
-                        "final_win_odds": cols[11] if len(cols) > 11 else "",
-                    }
+        # Extract runner finishing details (Result Table 2: defensive 11/12-col parser)
+        perf_by_no = _parse_local_results_perf_table(html)
 
         # Extract official Stewards' Incidents (競賽事件) & Official Dividends Table (派彩)
         incidents_by_no: Dict[int, str] = {}
@@ -1931,6 +2150,7 @@ class HkjcQuantEngine:
                         curr_pool = ""
 
         if perf_by_no:
+            has_in_running = any(_is_valid_in_running_str(v.get("in_running", "")) for v in perf_by_no.values())
             self._set_cache(
                 cache_key,
                 {
@@ -1939,6 +2159,8 @@ class HkjcQuantEngine:
                     "perf_by_no": {str(k): v for k, v in perf_by_no.items()},
                     "incidents_by_no": {str(k): v for k, v in incidents_by_no.items()},
                     "parsed_divs": parsed_divs,
+                    "has_in_running": has_in_running,
+                    "_fetched_ts": time.time(),
                 },
             )
 
@@ -2410,8 +2632,14 @@ class HkjcQuantEngine:
                 incidents_by_no = (lr_cache or {}).get("incidents_by_no") or {}
                 sec_times = (lr_cache or {}).get("sectional_times") or []
                 fo_list = settled_payload.get("full_order") or []
-                needs_backfill = bool(perf_by_no) and any(
+                perf_has_valid = any(
+                    _is_valid_in_running_str(v.get("in_running", "")) or ":" in str(v.get("finish_time", ""))
+                    for v in perf_by_no.values()
+                )
+                needs_backfill = bool(perf_by_no) and perf_has_valid and any(
                     fo.get("in_running") in ("-", "", None)
+                    or ":" in str(fo.get("in_running") or "")
+                    or (fo.get("finish_time_sec") not in ("-", "", None) and ":" not in str(fo.get("finish_time_sec") or ""))
                     or (fo.get("position", 99) > 1 and fo.get("beaten_lengths") in ("-", "", None))
                     for fo in fo_list
                 )
@@ -2470,9 +2698,11 @@ class HkjcQuantEngine:
                 h_no = int(fo["horse_no"])
                 p_info = perf_by_no.get(str(h_no)) or {}
                 pos = int(fo.get("position") or p_info.get("position") or 99)
-                if p_info.get("in_running"):
+                if _is_valid_in_running_str(p_info.get("in_running", "")):
                     fo["in_running"] = p_info["in_running"]
-                if p_info.get("finish_time"):
+                elif ":" in str(fo.get("in_running") or ""):
+                    fo["in_running"] = "-"
+                if p_info.get("finish_time") and ":" in str(p_info.get("finish_time") or ""):
                     fo["finish_time_sec"] = p_info["finish_time"]
                 if p_info.get("beaten_margin"):
                     bm = p_info["beaten_margin"]
@@ -2481,12 +2711,15 @@ class HkjcQuantEngine:
                 if incidents_by_no.get(str(h_no)):
                     fo["steward_incident"] = incidents_by_no[str(h_no)]
 
-                in_run_nums = [int(x) for x in re.findall(r"\d+", str(fo.get("in_running", "")))]
+                in_run_raw = str(fo.get("in_running", ""))
+                in_run_nums = [int(x) for x in re.findall(r"\d+", in_run_raw)] if _is_valid_in_running_str(in_run_raw) else []
                 if in_run_nums:
                     first_call = in_run_nums[0]
                     fo["actual_style"] = (
                         "LEADER" if first_call <= 2 else "ON_PACE" if first_call <= 5 else "CLOSER" if first_call >= 9 else "MIDFIELD"
                     )
+                elif ":" in str(in_run_raw) or fo.get("in_running") in ("-", "", None):
+                    fo["actual_style"] = ""
 
                 h_code = runner_code_map.get(h_no, "")
                 if h_code and (fo.get("actual_style") or incidents_by_no.get(str(h_no))):
@@ -2514,7 +2747,8 @@ class HkjcQuantEngine:
 
             w_item = fo_list[0]
             w_no = int(w_item["horse_no"])
-            w_in_run = [int(x) for x in re.findall(r"\d+", str(w_item.get("in_running", "")))]
+            w_ir_raw = str(w_item.get("in_running", ""))
+            w_in_run = [int(x) for x in re.findall(r"\d+", w_ir_raw)] if _is_valid_in_running_str(w_ir_raw) else []
             sec_str = " / ".join(f"{s}s" for s in sec_times) if sec_times else "官方標準分段"
             if w_in_run and w_in_run[0] >= 7:
                 actual_pace_desc = f"🚀 後上反先局 (分段: {sec_str}) — 頭馬 #{w_no} {w_item['horse_name_ch']} 沿途走位 [{w_item['in_running']}] 後勁凌厲奪冠"
@@ -3308,6 +3542,8 @@ class HkjcQuantEngine:
 
         race["_tri_prob_map"] = tri_prob_map
         race["_tri_pub_map"] = tri_pub_map
+        race["_qin_prob_map"] = qin_prob_map
+        race["_qpl_prob_map"] = qpl_prob_map
 
         # 5. Annotate each runner with EV, Closing Odds Estimate, Key Signals & Kelly Stake
         bankroll = self._get_current_bankroll_hkd(cfg)
@@ -3632,23 +3868,179 @@ class HkjcQuantEngine:
         race["exotic_recommendations"] = combined_exotics[:4]
         race["recommended_bets_preview"] = self._build_strategy_preview_items(race, cfg, bankroll)
 
+    def _build_s3_ev_pair_candidates(
+        self,
+        race: Dict[str, Any],
+        ranked_runners: List[Dict[str, Any]],
+        existing_keys: set,
+    ) -> List[Dict[str, Any]]:
+        """
+        Evaluates QIN (17.5% takeout) vs QPL (17.5% takeout) fairly by risk-adjusted EV score
+        across Top-4 runners so QPL never blindly preempts higher-value QIN pairs.
+        """
+        runners = race.get("runners") or []
+        runner_by_no = {int(r["horse_no"]): r for r in runners}
+        place_pays_three = len(runners) >= 7
+        top4_runners = [r for r in ranked_runners[:4] if len(r.get("recent_positions") or []) >= 2]
+        top2_nos = {int(r["horse_no"]) for r in ranked_runners[:2]}
+
+        qin_odds_map = race.get("_qin_odds_map") or {}
+        qpl_odds_map = race.get("_qpl_odds_map") or {}
+        qin_prob_map = dict(race.get("_qin_prob_map") or {})
+        qpl_prob_map = dict(race.get("_qpl_prob_map") or {})
+
+        # Populate fallback probabilities from MC paths if precomputed maps are absent
+        mc_paths = race.get("_mc_paths")
+        if (not qin_prob_map or (place_pays_three and not qpl_prob_map)) and mc_paths and mc_paths.get("c1") is not None:
+            idx_by_no = {int(h): i for i, h in enumerate(mc_paths.get("horse_nos") or [])}
+            c1 = np.asarray(mc_paths["c1"], dtype=np.int32)
+            c2 = np.asarray(mc_paths["c2"], dtype=np.int32)
+            c3 = np.asarray(mc_paths["c3"], dtype=np.int32) if mc_paths.get("c3") is not None else None
+            for i_a in range(len(top4_runners)):
+                for i_b in range(i_a + 1, len(top4_runners)):
+                    ha, hb = int(top4_runners[i_a]["horse_no"]), int(top4_runners[i_b]["horse_no"])
+                    pk = f"{min(ha, hb)}-{max(ha, hb)}"
+                    ia, ib = idx_by_no.get(ha, -1), idx_by_no.get(hb, -1)
+                    if ia < 0 or ib < 0:
+                        continue
+                    if pk not in qin_prob_map:
+                        qin_prob_map[pk] = float(np.mean(((c1 == ia) & (c2 == ib)) | ((c1 == ib) & (c2 == ia))))
+                    if place_pays_three and c3 is not None and pk not in qpl_prob_map:
+                        has_a = (c1 == ia) | (c2 == ia) | (c3 == ia)
+                        has_b = (c1 == ib) | (c2 == ib) | (c3 == ib)
+                        qpl_prob_map[pk] = float(np.mean(has_a & has_b))
+
+        rec_by_pool_pair = {
+            (ex.get("pool_type"), ex.get("selection_key")): ex
+            for ex in (race.get("exotic_recommendations") or [])
+            if ex.get("pool_type") in ("QUINELLA", "PLACE_QUINELLA")
+        }
+
+        mins_rem = race.get("minutes_to_post")
+        ex_time_mult = 1.0 if (mins_rem is None or mins_rem <= 0) else min(1.4, max(0.35, float(mins_rem) / 10.0))
+        is_settled = race.get("status") == "SETTLED"
+
+        def _disc(ra: Dict[str, Any], rb: Dict[str, Any], raw_o: Optional[float], mult: float) -> Optional[float]:
+            if not raw_o or raw_o <= 1.0:
+                return None
+            if is_settled:
+                return float(raw_o)
+            press = 0.0
+            for cr in (ra, rb):
+                press += max(0.0, float(cr.get("odds_velocity") or 0.0) * 0.12 + max(0.0, float(cr.get("cross_pool_ratio") or 1.0) - 1.12) * 0.07)
+            damp = min(0.18, (press / 2.0) * mult * ex_time_mult)
+            return round(max(1.05, 1.0 + (float(raw_o) - 1.0) * (1.0 - damp)), 2)
+
+        pair_cands: List[Dict[str, Any]] = []
+        seen_pool_keys: set = set()
+        for i_a in range(len(top4_runners)):
+            for i_b in range(i_a + 1, len(top4_runners)):
+                h1, h2 = int(top4_runners[i_a]["horse_no"]), int(top4_runners[i_b]["horse_no"])
+                h_lo, h_hi = min(h1, h2), max(h1, h2)
+                pair_key = f"{h_lo}-{h_hi}"
+                r1, r2 = runner_by_no[h_lo], runner_by_no[h_hi]
+                is_core = ({h_lo, h_hi} == top2_nos)
+
+                # Candidate 1: QUINELLA
+                if ("QUINELLA", pair_key) not in existing_keys:
+                    raw_qin = qin_odds_map.get(pair_key)
+                    p_qin_raw = qin_prob_map.get(pair_key, 0.0)
+                    rec_q = rec_by_pool_pair.get(("QUINELLA", pair_key))
+                    if (not raw_qin or raw_qin <= 1.0) and rec_q:
+                        raw_qin = float(rec_q.get("market_odds") or 0.0)
+                        if p_qin_raw <= 0.0:
+                            p_qin_raw = float(rec_q.get("benter2_prob") or 0.0)
+                    real_qin = _disc(r1, r2, raw_qin, 1.0)
+                    if real_qin and p_qin_raw > 0.0:
+                        mkt_qin = min(0.65, 0.825 / max(1.10, float(raw_qin)))
+                        p_qin_cal = 0.88 * p_qin_raw + 0.12 * mkt_qin
+                        qin_ev = round((p_qin_cal * real_qin - 1.0) * 100.0, 1)
+                        if qin_ev >= 10.0 and p_qin_cal >= 0.08:
+                            score_q = ((qin_ev / 100.0) * math.sqrt(max(0.01, p_qin_cal)) / (1.0 + qin_ev / 100.0)) + (0.015 if is_core else 0.0)
+                            pair_cands.append(
+                                {
+                                    "pool_type": "QUINELLA",
+                                    "pool_label": "連贏 (QIN)",
+                                    "selection_key": pair_key,
+                                    "selection_label": f"#{h_lo} {r1['horse_name_ch']} × #{h_hi} {r2['horse_name_ch']}",
+                                    "benter2_prob": round(p_qin_cal, 4),
+                                    "harville1_prob": round(float((rec_q or {}).get("harville1_prob") or (p_qin_cal * 0.90)), 4),
+                                    "market_odds": real_qin,
+                                    "ev_pct": qin_ev,
+                                    "rec_stake_hkd": 0.0,
+                                    "score": score_q,
+                                    "rationale": f"S3 17.5%擇優連贏 {real_qin}x · EV +{qin_ev}% (命中率 {(p_qin_cal * 100):.1f}%)",
+                                }
+                            )
+                            seen_pool_keys.add(("QUINELLA", pair_key))
+
+                # Candidate 2: PLACE_QUINELLA
+                if place_pays_three and ("PLACE_QUINELLA", pair_key) not in existing_keys:
+                    raw_qpl = qpl_odds_map.get(pair_key)
+                    p_qpl_raw = qpl_prob_map.get(pair_key, 0.0)
+                    rec_qp = rec_by_pool_pair.get(("PLACE_QUINELLA", pair_key))
+                    if (not raw_qpl or raw_qpl <= 1.0) and rec_qp:
+                        raw_qpl = float(rec_qp.get("market_odds") or 0.0)
+                        if p_qpl_raw <= 0.0:
+                            p_qpl_raw = float(rec_qp.get("benter2_prob") or 0.0)
+                    real_qpl = _disc(r1, r2, raw_qpl, 0.85)
+                    if real_qpl and p_qpl_raw > 0.0:
+                        mkt_qpl = min(0.82, 0.825 / max(1.05, float(raw_qpl)))
+                        p_qpl_cal = 0.86 * p_qpl_raw + 0.14 * mkt_qpl
+                        qpl_ev = round((p_qpl_cal * real_qpl - 1.0) * 100.0, 1)
+                        if qpl_ev >= 6.0 and p_qpl_cal >= 0.16:
+                            score_qp = ((qpl_ev / 100.0) * math.sqrt(max(0.01, p_qpl_cal)) / (1.0 + qpl_ev / 100.0)) + (0.015 if is_core else 0.0)
+                            pair_cands.append(
+                                {
+                                    "pool_type": "PLACE_QUINELLA",
+                                    "pool_label": "位置Q (QPL)",
+                                    "selection_key": pair_key,
+                                    "selection_label": f"#{h_lo} {r1['horse_name_ch']} × #{h_hi} {r2['horse_name_ch']}",
+                                    "benter2_prob": round(p_qpl_cal, 4),
+                                    "harville1_prob": round(float((rec_qp or {}).get("harville1_prob") or min(0.85, p_qpl_cal * 0.92)), 4),
+                                    "market_odds": real_qpl,
+                                    "ev_pct": qpl_ev,
+                                    "rec_stake_hkd": 0.0,
+                                    "score": score_qp,
+                                    "rationale": f"S3 17.5%擇優位置Q {real_qpl}x · EV +{qpl_ev}% (命中率 {(p_qpl_cal * 100):.1f}%)",
+                                }
+                            )
+                            seen_pool_keys.add(("PLACE_QUINELLA", pair_key))
+
+        # Include any pre-built exotic_recommendations pair missing from maps above
+        for (pt, pk), ex in rec_by_pool_pair.items():
+            if (pt, pk) in seen_pool_keys or (pt, pk) in existing_keys:
+                continue
+            ev_v = float(ex.get("ev_pct") or 0.0)
+            p_v = float(ex.get("benter2_prob") or 0.0)
+            if (pt == "QUINELLA" and ev_v >= 10.0 and p_v >= 0.08) or (pt == "PLACE_QUINELLA" and place_pays_three and ev_v >= 6.0 and p_v >= 0.16):
+                ex_copy = dict(ex)
+                ex_copy["score"] = ((ev_v / 100.0) * math.sqrt(max(0.01, p_v)) / (1.0 + ev_v / 100.0)) + (0.015 if ex.get("is_core_top2") else 0.0)
+                pair_cands.append(ex_copy)
+
+        pair_cands.sort(key=lambda x: (x["score"], 1 if x["pool_type"] == "QUINELLA" else 0), reverse=True)
+        return pair_cands
+
     def _select_and_size_portfolio_bets(
         self,
         race: Dict[str, Any],
         cfg: Dict[str, Any],
         bankroll: float,
         existing_keys: Optional[set] = None,
+        shadow_spec: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """
         Unified candidate selection + Simultaneous 20,000-Path Monte Carlo Portfolio Kelly Optimizer,
-        shared identically by live preview and T-5m AUTO_KELLY placement.
+        shared identically by live preview, T-5m AUTO_KELLY placement, and silent Shadow tracks.
         """
         if not race.get("has_live_odds"):
             return []
         existing_keys = existing_keys or set()
         max_race_budget = bankroll * (float(cfg.get("max_race_exposure_pct", 8.0)) / 100.0)
         min_bet_unit = max(10.0, min(100.0, round(bankroll * 0.001, -1)))
-        kelly_frac = float(cfg.get("kelly_fraction", 0.25))
+        kelly_frac = float(shadow_spec["kelly_fraction"]) if shadow_spec else float(cfg.get("kelly_fraction", 0.25))
+        floor_trigger = shadow_spec.get("floor_trigger") if shadow_spec else None
+        require_single_kelly_floor = shadow_spec is None
         min_ev = float(cfg.get("min_ev_win_pct", 5.0))
         ranked_runners = sorted(race.get("runners") or [], key=lambda x: x["benter2_prob"], reverse=True)
         cand_specs: List[Dict[str, Any]] = []
@@ -3660,7 +4052,7 @@ class HkjcQuantEngine:
                 r
                 for idx_r, r in enumerate(ranked_runners[:3])
                 if r["win_ev_pct"] >= min_ev
-                and r["rec_win_stake_hkd"] >= min_bet_unit
+                and (not require_single_kelly_floor or r["rec_win_stake_hkd"] >= min_bet_unit)
                 and 1.4 <= r["market_win_odds"] <= 18.0
                 and r["benter2_prob"] >= 0.15
                 and ("WIN", str(r["horse_no"])) not in existing_keys
@@ -3707,7 +4099,7 @@ class HkjcQuantEngine:
                 and ("PLACE", str(r["horse_no"])) not in existing_keys
                 and len(r.get("recent_positions") or []) >= 2
                 and r["place_ev_pct"] >= min_ev
-                and r["rec_place_stake_hkd"] >= min_bet_unit
+                and (not require_single_kelly_floor or r["rec_place_stake_hkd"] >= min_bet_unit)
                 and r["benter2_place_prob"] >= 0.34
                 and 1.2 <= r["market_place_odds"] <= 6.5
             ],
@@ -3736,27 +4128,52 @@ class HkjcQuantEngine:
                 }
             )
 
-        if cfg.get("enable_exotic_bets", True) and race.get("exotic_recommendations"):
-            ex_recs = race["exotic_recommendations"]
-            pair_cands = [
-                ex for ex in ex_recs
-                if ex["pool_type"] in ("QUINELLA", "PLACE_QUINELLA")
-                and (ex["pool_type"], ex["selection_key"]) not in existing_keys
-            ]
-            high_ex_cands = sorted(
-                [
-                    ex
-                    for ex in ex_recs
-                    if (ex["pool_type"], ex["selection_key"]) not in existing_keys
-                    and ex.get("has_live_pool_odds", False)
-                    and (
-                        (ex["pool_type"] == "FORECAST" and 18.0 <= ex["ev_pct"] <= 48.0 and ex["benter2_prob"] >= 0.065 and ex["market_odds"] <= 40.0)
-                        or (ex["pool_type"] == "TRIO" and 20.0 <= ex["ev_pct"] <= 42.0 and ex["benter2_prob"] >= 0.085 and ex["market_odds"] <= 40.0)
-                    )
-                ],
-                key=lambda x: (1 if x["pool_type"] == "TRIO" else 0, x["benter2_prob"]),
-                reverse=True,
-            )
+        ev_pair_mode = bool(shadow_spec and shadow_spec.get("ev_pair_mode"))
+        sat_min_ev = float(shadow_spec.get("satellite_min_ev", 22.0)) if shadow_spec else 18.0
+        has_any_exotic_inputs = bool(
+            race.get("exotic_recommendations") or (ev_pair_mode and (race.get("_qin_odds_map") or race.get("_qpl_odds_map")))
+        )
+        if cfg.get("enable_exotic_bets", True) and has_any_exotic_inputs:
+            ex_recs = race.get("exotic_recommendations") or []
+            if ev_pair_mode:
+                pair_cands = self._build_s3_ev_pair_candidates(race, ranked_runners, existing_keys)
+                high_ex_cands = sorted(
+                    [
+                        ex
+                        for ex in ex_recs
+                        if (ex["pool_type"], ex["selection_key"]) not in existing_keys
+                        and ex.get("has_live_pool_odds", False)
+                        and (
+                            (ex["pool_type"] == "FORECAST" and sat_min_ev <= ex["ev_pct"] <= 55.0 and ex["benter2_prob"] >= 0.065 and ex["market_odds"] <= 40.0)
+                            or (ex["pool_type"] == "TRIO" and sat_min_ev <= ex["ev_pct"] <= 45.0 and ex["benter2_prob"] >= 0.085 and ex["market_odds"] <= 40.0)
+                        )
+                    ],
+                    key=lambda x: (1 if x["pool_type"] == "TRIO" else 0, x["benter2_prob"]),
+                    reverse=True,
+                )
+                ex_mult_map = {"QUINELLA": 0.55, "PLACE_QUINELLA": 0.55, "FORECAST": 0.25, "TRIO": 0.18}
+            else:
+                pair_cands = [
+                    ex for ex in ex_recs
+                    if ex["pool_type"] in ("QUINELLA", "PLACE_QUINELLA")
+                    and (ex["pool_type"], ex["selection_key"]) not in existing_keys
+                ]
+                high_ex_cands = sorted(
+                    [
+                        ex
+                        for ex in ex_recs
+                        if (ex["pool_type"], ex["selection_key"]) not in existing_keys
+                        and ex.get("has_live_pool_odds", False)
+                        and (
+                            (ex["pool_type"] == "FORECAST" and 18.0 <= ex["ev_pct"] <= 48.0 and ex["benter2_prob"] >= 0.065 and ex["market_odds"] <= 40.0)
+                            or (ex["pool_type"] == "TRIO" and 20.0 <= ex["ev_pct"] <= 42.0 and ex["benter2_prob"] >= 0.085 and ex["market_odds"] <= 40.0)
+                        )
+                    ],
+                    key=lambda x: (1 if x["pool_type"] == "TRIO" else 0, x["benter2_prob"]),
+                    reverse=True,
+                )
+                ex_mult_map = {"QUINELLA": 0.55, "PLACE_QUINELLA": 0.55, "FORECAST": 0.35, "TRIO": 0.22}
+
             chosen_ex_list = (pair_cands[:1] + high_ex_cands[:1])[: max(0, 3 - len(cand_specs))]
             p_lbl_map = {"QUINELLA": "連贏", "PLACE_QUINELLA": "位置Q", "FORECAST": "二重彩", "TRIO": "單T"}
             ex_cap_map = {
@@ -3765,7 +4182,6 @@ class HkjcQuantEngine:
                 "FORECAST": max(20.0, min(600.0, round(bankroll * 0.006, -1))),
                 "TRIO": max(20.0, min(350.0, round(bankroll * 0.0035, -1))),
             }
-            ex_mult_map = {"QUINELLA": 0.55, "PLACE_QUINELLA": 0.55, "FORECAST": 0.35, "TRIO": 0.22}
             for top_ex in chosen_ex_list:
                 pt = top_ex["pool_type"]
                 pm = ex_mult_map.get(pt, 0.50)
@@ -3800,6 +4216,7 @@ class HkjcQuantEngine:
             kelly_frac=kelly_frac,
             max_race_budget=max_race_budget,
             min_bet_unit=min_bet_unit,
+            small_bankroll_floor_trigger=floor_trigger,
         )
         out: List[Dict[str, Any]] = []
         for cand, stake_hkd in zip(cand_specs, opt_stakes):
@@ -3807,6 +4224,15 @@ class HkjcQuantEngine:
                 cand["stake_hkd"] = stake_hkd
                 out.append(cand)
         return out
+
+    def _select_and_size_shadow_bets(
+        self,
+        race: Dict[str, Any],
+        cfg: Dict[str, Any],
+        spec: Dict[str, Any],
+        bankroll: float,
+    ) -> List[Dict[str, Any]]:
+        return self._select_and_size_portfolio_bets(race, cfg, bankroll, shadow_spec=spec)
 
     def _build_strategy_preview_items(
         self, race: Dict[str, Any], cfg: Dict[str, Any], bankroll: float
@@ -3841,6 +4267,111 @@ class HkjcQuantEngine:
             open_stake = float(row["open_stake"] or 0.0)
             realized_pnl = float(row["realized_pnl"] or 0.0)
         return max(100.0, initial_bk + realized_pnl - open_stake)
+
+    def _get_shadow_baseline_meta(self) -> Dict[str, Any]:
+        with self.db._connect() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = 'hkjc_shadow_baseline_meta'").fetchone()
+            if row:
+                return json.loads(row["value"])
+        return {
+            "clean_start_ts": utc_now_iso(),
+            "initial_shadow_bankroll_hkd": 2000.0,
+            "gate_min_clean_races": 50,
+            "gate_min_bets": 25,
+            "gate_max_dd_pct": 25.0,
+        }
+
+    def _get_shadow_bankroll_hkd(self, strategy_id: str) -> float:
+        meta = self._get_shadow_baseline_meta()
+        initial_bk = float(meta.get("initial_shadow_bankroll_hkd", 2000.0))
+        with self.db._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    COALESCE(SUM(CASE WHEN status = 'OPEN' THEN stake_hkd ELSE 0 END), 0.0) AS open_stake,
+                    COALESCE(SUM(CASE WHEN status IN ('WON', 'LOST') THEN net_pnl_hkd ELSE 0 END), 0.0) AS realized_pnl
+                FROM hkjc_shadow_bets
+                WHERE strategy_id = ?
+                """,
+                (strategy_id,),
+            ).fetchone()
+            open_stake = float((row["open_stake"] if row else 0.0) or 0.0)
+            realized_pnl = float((row["realized_pnl"] if row else 0.0) or 0.0)
+        return max(100.0, initial_bk + realized_pnl - open_stake)
+
+    def _place_shadow_bets_for_single_race(
+        self, race: Dict[str, Any], cfg: Optional[Dict[str, Any]] = None
+    ) -> int:
+        if cfg is None:
+            cfg = self.get_config()
+        if self._is_race_closed_or_finished(race) or not race.get("has_live_odds"):
+            return 0
+        if not self.meeting_info.get("is_local_hk", True):
+            return 0
+        race_id = race["race_id"]
+        race_no = int(race["race_no"])
+        race_name = race["race_name"]
+        model_ver = self.get_model_state()["version"]
+        now = utc_now_iso()
+        inserted_total = 0
+
+        for spec in SHADOW_STRATEGY_SPECS:
+            sid = spec["strategy_id"]
+            with self.db._connect() as conn:
+                existing_cnt = int(
+                    conn.execute(
+                        "SELECT COUNT(*) AS c FROM hkjc_shadow_bets WHERE strategy_id = ? AND race_id = ?",
+                        (sid, race_id),
+                    ).fetchone()["c"]
+                    or 0
+                )
+            if existing_cnt > 0:
+                continue
+
+            sh_bankroll = self._get_shadow_bankroll_hkd(sid)
+            items = self._select_and_size_shadow_bets(race, cfg, spec, sh_bankroll)
+            if not items:
+                continue
+
+            max_race_budget = sh_bankroll * (float(cfg.get("max_race_exposure_pct", 8.0)) / 100.0)
+            staked_sum = 0.0
+            with self.db._connect() as conn:
+                for item in items:
+                    stake = min(float(item["stake_hkd"]), max(0.0, max_race_budget - staked_sum))
+                    if stake < 10.0:
+                        continue
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO hkjc_shadow_bets (
+                            strategy_id, strategy_label, race_id, race_no, race_name,
+                            pool_type, selection_key, selection_label, model_version,
+                            benter1_prob, benter2_prob, market_odds, expected_value_pct,
+                            kelly_fraction_used, stake_hkd, status, rationale, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?)
+                        """,
+                        (
+                            sid,
+                            spec["label"],
+                            race_id,
+                            race_no,
+                            race_name,
+                            item["pool_type"],
+                            item["selection_key"],
+                            item["selection_label_full"],
+                            model_ver,
+                            item["benter1_prob"],
+                            item["benter2_prob"],
+                            item["market_odds"],
+                            item["ev_pct"],
+                            item["kelly_fraction_used"],
+                            stake,
+                            item["rationale"],
+                            now,
+                        ),
+                    )
+                    staked_sum += stake
+                    inserted_total += 1
+        return inserted_total
 
     _CLOSED_HKJC_RACE_STATUSES = ("CLOSED", "INTERIM", "RESULT", "FINALIZED", "ABANDONED", "CANCELLED", "VOID")
 
@@ -4220,62 +4751,16 @@ class HkjcQuantEngine:
             for b in open_bets:
                 b_dict = dict(b)
                 stake = float(b_dict["stake_hkd"])
-                p_type = b_dict["pool_type"]
-                s_key = b_dict["selection_key"]
-
-                # Check if selection was scratched -> full refund
-                sel_nos = [int(x) for x in re.split(r"[-,>]", s_key) if x.isdigit()]
-                if any(h_no not in active_horse_nos for h_no in sel_nos):
-                    conn.execute(
-                        """
-                        UPDATE hkjc_paper_bets
-                        SET status = 'REFUNDED', settled_dividend_per_10 = 10.0, payout_hkd = ?, net_pnl_hkd = 0.0, settled_at = ?
-                        WHERE id = ?
-                        """,
-                        (stake, now, b_dict["id"]),
-                    )
-                    b_dict.update({"status": "REFUNDED", "payout_hkd": stake, "net_pnl_hkd": 0.0, "settled_at": now})
-                    settled_bets.append(b_dict)
-                    continue
-
-                race_staked_hkd += stake
-                won = False
-                div_per_10 = 0.0
-                win_map = dividends.get("WIN_MAP") or {str(winner_no): dividends["WIN"]["dividend_per_10"]}
-                qin_map = dividends.get("QUINELLA_MAP") or {top2_key: dividends["QUINELLA"]["dividend_per_10"]}
-                fct_default_key = f"{winner_no}>{second_no}"
-                fct_map = dividends.get("FORECAST_MAP") or {
-                    fct_default_key: (dividends.get("FORECAST") or {}).get("dividend_per_10", 0.0)
-                }
-                trio_sorted_top3 = sorted((winner_no, second_no, third_no))
-                trio_default_key = f"{trio_sorted_top3[0]}-{trio_sorted_top3[1]}-{trio_sorted_top3[2]}"
-                tri_map = dividends.get("TRIO_MAP") or {
-                    trio_default_key: (dividends.get("TRIO") or {}).get("dividend_per_10", 0.0)
-                }
-
-                if p_type == "WIN" and str(int(s_key)) in win_keys:
-                    won = True
-                    div_per_10 = _parse_div_float(win_map.get(str(int(s_key))), dividends["WIN"]["dividend_per_10"])
-                elif p_type == "PLACE" and str(int(s_key)) in dividends["PLACE"]:
-                    won = True
-                    div_per_10 = _parse_div_float(dividends["PLACE"].get(str(int(s_key))), 15.0)
-                elif p_type == "QUINELLA" and s_key in qin_keys:
-                    won = True
-                    div_per_10 = _parse_div_float(qin_map.get(s_key), dividends["QUINELLA"]["dividend_per_10"])
-                elif p_type == "PLACE_QUINELLA" and s_key in dividends["PLACE_QUINELLA"] and s_key in pq_keys:
-                    won = True
-                    div_per_10 = _parse_div_float(dividends["PLACE_QUINELLA"].get(s_key), 25.0)
-                elif p_type == "FORECAST" and s_key in fct_keys:
-                    won = True
-                    div_per_10 = _parse_div_float(fct_map.get(s_key), (dividends.get("FORECAST") or {}).get("dividend_per_10", 0.0))
-                elif p_type == "TRIO" and s_key in tri_keys:
-                    won = True
-                    div_per_10 = _parse_div_float(tri_map.get(s_key), (dividends.get("TRIO") or {}).get("dividend_per_10", 0.0))
-
-                payout = round(stake * (div_per_10 / 10.0), 2) if won else 0.0
-                net_pnl = round(payout - stake, 2)
-                race_pnl_hkd += net_pnl
-                new_status = "WON" if won else "LOST"
+                ev_res = _evaluate_bet_payout(
+                    pool_type=b_dict["pool_type"],
+                    selection_key=b_dict["selection_key"],
+                    stake_hkd=stake,
+                    active_horse_nos=active_horse_nos,
+                    outcome=outcome,
+                )
+                if ev_res["status"] in ("WON", "LOST"):
+                    race_staked_hkd += stake
+                    race_pnl_hkd += ev_res["net_pnl_hkd"]
 
                 conn.execute(
                     """
@@ -4283,18 +4768,46 @@ class HkjcQuantEngine:
                     SET status = ?, settled_dividend_per_10 = ?, payout_hkd = ?, net_pnl_hkd = ?, settled_at = ?
                     WHERE id = ?
                     """,
-                    (new_status, div_per_10, payout, net_pnl, now, b_dict["id"]),
+                    (
+                        ev_res["status"],
+                        ev_res["settled_dividend_per_10"],
+                        ev_res["payout_hkd"],
+                        ev_res["net_pnl_hkd"],
+                        now,
+                        b_dict["id"],
+                    ),
                 )
-                b_dict.update(
-                    {
-                        "status": new_status,
-                        "settled_dividend_per_10": div_per_10,
-                        "payout_hkd": payout,
-                        "net_pnl_hkd": net_pnl,
-                        "settled_at": now,
-                    }
-                )
+                b_dict.update({**ev_res, "settled_at": now})
                 settled_bets.append(b_dict)
+
+            open_shadow_bets = conn.execute(
+                "SELECT * FROM hkjc_shadow_bets WHERE race_id = ? AND status = 'OPEN'",
+                (race["race_id"],),
+            ).fetchall()
+            for sb in open_shadow_bets:
+                sb_dict = dict(sb)
+                sb_res = _evaluate_bet_payout(
+                    pool_type=sb_dict["pool_type"],
+                    selection_key=sb_dict["selection_key"],
+                    stake_hkd=float(sb_dict["stake_hkd"]),
+                    active_horse_nos=active_horse_nos,
+                    outcome=outcome,
+                )
+                conn.execute(
+                    """
+                    UPDATE hkjc_shadow_bets
+                    SET status = ?, settled_dividend_per_10 = ?, payout_hkd = ?, net_pnl_hkd = ?, settled_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        sb_res["status"],
+                        sb_res["settled_dividend_per_10"],
+                        sb_res["payout_hkd"],
+                        sb_res["net_pnl_hkd"],
+                        now,
+                        sb_dict["id"],
+                    ),
+                )
 
         # 3. Post-Race Comparison, Empirical Residual Attribution & Self-Upgrade
         comparison, evolution_record = self._compare_diagnose_and_upgrade(
@@ -4404,7 +4917,8 @@ class HkjcQuantEngine:
                 inc_text = incidents_by_no.get(str(h_no)) or "沿途走位正常，無特別事故報告。"
 
                 # Infer actual running style from in_running string (e.g. '8 6 1' or '1 1 1')
-                in_run_nums = [int(x) for x in re.findall(r"\d+", in_running)]
+                in_run_raw_val = str(in_running or "")
+                in_run_nums = [int(x) for x in re.findall(r"\d+", in_run_raw_val)] if _is_valid_in_running_str(in_run_raw_val) else []
                 actual_style = ""
                 if in_run_nums:
                     first_call = in_run_nums[0]
@@ -4616,7 +5130,8 @@ class HkjcQuantEngine:
                 tri_divs_map[tk] = round(tri_div_10 / max(1, len(tri_keys)), 1)
 
         # Describe actual pace & sectional scenario
-        w_in_run = [int(x) for x in re.findall(r"\d+", w_item.get("in_running", ""))]
+        w_ir_out = str(w_item.get("in_running", ""))
+        w_in_run = [int(x) for x in re.findall(r"\d+", w_ir_out)] if _is_valid_in_running_str(w_ir_out) else []
         sec_str = " / ".join(f"{s}s" for s in sec_times) if sec_times else "官方標準分段"
         if w_in_run and w_in_run[0] >= 7:
             actual_pace_desc = f"🚀 後上反先局 (分段: {sec_str}) — 頭馬 #{w_no} {w_item['horse_name_ch']} 沿途走位 [{w_item['in_running']}] 後勁凌厲奪冠"
@@ -4806,7 +5321,8 @@ class HkjcQuantEngine:
             draw_cov_den += rel_w * (centered_draw ** 2 + 0.20)
 
             # Full-field in-running pace residual correlation (+ = closers/midfield favored, - = front-runners favored)
-            in_run_nums = [int(x) for x in re.findall(r"\d+", item["in_running"])]
+            ir_item_raw = str(item.get("in_running") or "")
+            in_run_nums = [int(x) for x in re.findall(r"\d+", ir_item_raw)] if _is_valid_in_running_str(ir_item_raw) else []
             first_call = float(in_run_nums[0]) if in_run_nums else float(r_obj["draw"])
             pos_gained = (first_call - actual_pos) if in_run_nums else 0.0
             centered_early = (first_call - (n_ordered + 1) / 2.0) / 5.0
@@ -5001,7 +5517,8 @@ class HkjcQuantEngine:
             f4 = float(splits_o[0]) if splits_o and 10.0 <= float(splits_o[0]) <= 30.0 else None
             par_diff = (adj_l4_par - float(l4)) if (l4 and 17.0 <= float(l4) <= 29.5) else None
             f400_diff = scale_early_split_diff(e4_par, f4) if (f4 is not None) else None
-            in_nums = [int(x) for x in re.findall(r"\d+", item.get("in_running") or "")]
+            ir_o_raw = str(item.get("in_running") or "")
+            in_nums = [int(x) for x in re.findall(r"\d+", ir_o_raw)] if _is_valid_in_running_str(ir_o_raw) else []
             g_loss = min(0.35, max(0.0, (in_nums[0] - item["pos"]) * 0.05)) if (in_nums and (par_diff or 0.0) > 0.12) else 0.0
             inc_str = ""
             for fo in outcome["full_order"]:
@@ -5241,6 +5758,7 @@ class HkjcQuantEngine:
             conn.execute("DELETE FROM hkjc_race_results")
             conn.execute("DELETE FROM hkjc_triple_trio_predictions")
             if reset_model_weights:
+                conn.execute("DELETE FROM hkjc_shadow_bets")
                 conn.execute("DELETE FROM hkjc_model_evolutions")
                 conn.execute("DELETE FROM settings WHERE key IN ('hkjc_v3_rolled_gbdt', 'hkjc_v3_micro_head')")
                 conn.execute("DELETE FROM hkjc_horse_bayesian_state")
@@ -5251,6 +5769,28 @@ class HkjcQuantEngine:
                     "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
                     ("hkjc_model_state", json.dumps(init_state), utc_now_iso()),
                 )
+                cfg_row_rst = conn.execute("SELECT value FROM settings WHERE key = 'hkjc_config'").fetchone()
+                cfg_data_rst = json.loads(cfg_row_rst["value"]) if cfg_row_rst else {}
+                init_bk_rst = float(cfg_data_rst.get("initial_bankroll_hkd", 2000.0))
+                now_rst = utc_now_iso()
+                conn.execute(
+                    "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
+                    (
+                        "hkjc_shadow_baseline_meta",
+                        json.dumps(
+                            {
+                                "clean_start_ts": now_rst,
+                                "initial_shadow_bankroll_hkd": round(max(1000.0, init_bk_rst), 2),
+                                "gate_min_clean_races": 50,
+                                "gate_min_bets": 25,
+                                "gate_max_dd_pct": 25.0,
+                            }
+                        ),
+                        now_rst,
+                    ),
+                )
+            elif self.meeting_info.get("date"):
+                conn.execute("DELETE FROM hkjc_shadow_bets WHERE race_id LIKE ?", (f"HKJC-{self.meeting_info['date']}-%",))
 
         self._locked_t5_race_ids.clear()
         self._tg_retry_after_mono.clear()
@@ -5833,6 +6373,7 @@ class HkjcQuantEngine:
                 continue
             if cfg.get("auto_paper_bet_enabled", True) and self.meeting_info.get("is_local_hk", True):
                 self._place_auto_bets_for_single_race(target_race, cfg)
+                self._place_shadow_bets_for_single_race(target_race, cfg)
             tg_cfg = self.get_telegram_config(mask_token=True)
             if tg_cfg.get("enabled", True) and tg_cfg.get("auto_push_pre_race", True):
                 msg_text = self.format_race_strategy_telegram_message(target_race)
@@ -6153,6 +6694,7 @@ class HkjcQuantEngine:
             return post_res
         if cfg.get("auto_paper_bet_enabled", True) and self.meeting_info.get("is_local_hk", True):
             self._place_auto_bets_for_single_race(next_open, cfg)
+            self._place_shadow_bets_for_single_race(next_open, cfg)
         if tg_cfg.get("enabled", True) and tg_cfg.get("auto_push_pre_race", True):
             msg_text = self.format_race_strategy_telegram_message(next_open)
             pre_res = await self.send_telegram_message(
@@ -6341,6 +6883,204 @@ class HkjcQuantEngine:
             msg_type="PRE_RACE_STRATEGY",
         )
 
+    @staticmethod
+    def _compute_bet_series_metrics(rows: List[Dict[str, Any]], initial_bankroll: float) -> Dict[str, Any]:
+        settled = [r for r in rows if r.get("status") in ("WON", "LOST")]
+        open_stake = sum(float(r.get("stake_hkd") or 0.0) for r in rows if r.get("status") == "OPEN")
+        total_bets = len(rows)
+        settled_bets = len(settled)
+        won_bets = sum(1 for r in settled if r.get("status") == "WON")
+        total_stake = sum(float(r.get("stake_hkd") or 0.0) for r in settled)
+        net_pnl = sum(float(r.get("net_pnl_hkd") or 0.0) for r in settled)
+        roi_pct = round((net_pnl / total_stake) * 100.0, 1) if total_stake > 0 else 0.0
+        win_rate_pct = round((won_bets / settled_bets) * 100.0, 1) if settled_bets > 0 else 0.0
+
+        eq = max(100.0, float(initial_bankroll))
+        peak = eq
+        max_dd_pct = 0.0
+        bet_returns: List[float] = []
+        for r in settled:
+            st = float(r.get("stake_hkd") or 0.0)
+            pnl = float(r.get("net_pnl_hkd") or 0.0)
+            eq += pnl
+            if eq > peak:
+                peak = eq
+            dd = ((peak - eq) / peak * 100.0) if peak > 0 else 0.0
+            if dd > max_dd_pct:
+                max_dd_pct = dd
+            if st > 0:
+                bet_returns.append(pnl / st)
+
+        sharpe = 0.0
+        if len(bet_returns) >= 2:
+            mean_r = sum(bet_returns) / len(bet_returns)
+            var_r = sum((x - mean_r) ** 2 for x in bet_returns) / (len(bet_returns) - 1)
+            std_r = math.sqrt(max(0.0, var_r))
+            if std_r > 1e-9:
+                sharpe = round(mean_r / std_r, 3)
+
+        return {
+            "total_bets": total_bets,
+            "settled_bets": settled_bets,
+            "won_bets": won_bets,
+            "win_rate_pct": win_rate_pct,
+            "open_stake_hkd": round(open_stake, 2),
+            "total_stake_hkd": round(total_stake, 2),
+            "net_pnl_hkd": round(net_pnl, 2),
+            "roi_pct": roi_pct,
+            "max_dd_pct": round(max_dd_pct, 2),
+            "sharpe_per_bet": sharpe,
+            "equity_hkd": round(initial_bankroll + net_pnl, 2),
+        }
+
+    def _build_cross_meeting_analytics(self, cfg: Dict[str, Any], model_state: Dict[str, Any]) -> Dict[str, Any]:
+        meta = self._get_shadow_baseline_meta()
+        clean_start_ts = str(meta.get("clean_start_ts") or "")
+        shadow_init_bk = float(meta.get("initial_shadow_bankroll_hkd", 2000.0))
+        target_races = int(meta.get("gate_min_clean_races", 50))
+        target_bets = int(meta.get("gate_min_bets", 25))
+        max_dd_limit = float(meta.get("gate_max_dd_pct", 25.0))
+        primary_init_bk = float(cfg.get("initial_bankroll_hkd", 2000.0))
+
+        with self.db._connect() as conn:
+            total_settled_races = int(conn.execute("SELECT COUNT(*) AS c FROM hkjc_race_results").fetchone()["c"] or 0)
+            clean_races = int(
+                conn.execute(
+                    "SELECT COUNT(*) AS c FROM hkjc_race_results WHERE settled_at >= ?",
+                    (clean_start_ts,),
+                ).fetchone()["c"]
+                or 0
+            )
+            all_primary_rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM hkjc_paper_bets ORDER BY COALESCE(settled_at, created_at) ASC, id ASC"
+                ).fetchall()
+            ]
+            clean_primary_rows = [
+                r for r in all_primary_rows if str(r.get("created_at") or "") >= clean_start_ts
+            ]
+            shadow_rows_all = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM hkjc_shadow_bets ORDER BY COALESCE(settled_at, created_at) ASC, id ASC"
+                ).fetchall()
+            ]
+            arch_row = conn.execute(
+                "SELECT COUNT(DISTINCT race_id) AS races FROM hkjc_prerace_feature_archive WHERE outcome_pos IS NOT NULL"
+            ).fetchone()
+            archived_races = int((arch_row["races"] if arch_row else 0) or 0)
+
+        primary_all_stats = self._compute_bet_series_metrics(all_primary_rows, primary_init_bk)
+        primary_clean_stats = self._compute_bet_series_metrics(clean_primary_rows, shadow_init_bk)
+
+        pool_order = ["WIN", "PLACE", "PLACE_QUINELLA", "QUINELLA", "FORECAST", "TRIO"]
+        pool_labels = {
+            "WIN": "獨贏 WIN",
+            "PLACE": "位置 PLA",
+            "PLACE_QUINELLA": "位置Q QPL",
+            "QUINELLA": "連贏 QIN",
+            "FORECAST": "二重彩 FCT",
+            "TRIO": "單T TRI",
+        }
+        rows_by_pool: Dict[str, List[Dict[str, Any]]] = {p: [] for p in pool_order}
+        for r in all_primary_rows:
+            pt = str(r.get("pool_type") or "")
+            rows_by_pool.setdefault(pt, []).append(r)
+
+        pool_breakdown = []
+        for pt in pool_order:
+            p_rows = rows_by_pool.get(pt) or []
+            p_settled = [x for x in p_rows if x.get("status") in ("WON", "LOST")]
+            p_won = sum(1 for x in p_settled if x.get("status") == "WON")
+            p_stake = sum(float(x.get("stake_hkd") or 0.0) for x in p_settled)
+            p_pnl = sum(float(x.get("net_pnl_hkd") or 0.0) for x in p_settled)
+            pool_breakdown.append(
+                {
+                    "pool_type": pt,
+                    "pool_label": pool_labels.get(pt, pt),
+                    "total_bets": len(p_rows),
+                    "settled_bets": len(p_settled),
+                    "won_bets": p_won,
+                    "win_rate_pct": round((p_won / len(p_settled)) * 100.0, 1) if p_settled else 0.0,
+                    "stake_hkd": round(p_stake, 2),
+                    "net_pnl_hkd": round(p_pnl, 2),
+                    "roi_pct": round((p_pnl / p_stake) * 100.0, 1) if p_stake > 0 else 0.0,
+                }
+            )
+
+        rows_by_strat: Dict[str, List[Dict[str, Any]]] = {}
+        for sr in shadow_rows_all:
+            rows_by_strat.setdefault(str(sr.get("strategy_id") or ""), []).append(sr)
+
+        shadow_tracks = []
+        for spec in SHADOW_STRATEGY_SPECS:
+            sid = spec["strategy_id"]
+            st = self._compute_bet_series_metrics(rows_by_strat.get(sid) or [], shadow_init_bk)
+            beats_pnl = st["net_pnl_hkd"] > primary_clean_stats["net_pnl_hkd"] and st["net_pnl_hkd"] > 0.0
+            beats_sharpe = st["sharpe_per_bet"] > primary_clean_stats["sharpe_per_bet"]
+            gate_races_ok = clean_races >= target_races
+            gate_bets_ok = st["settled_bets"] >= target_bets
+            gate_dd_ok = st["max_dd_pct"] <= max_dd_limit
+            gate_passed = gate_races_ok and gate_bets_ok and gate_dd_ok and beats_pnl and beats_sharpe
+            if gate_passed:
+                status_lbl = "🎯 達標可晉升"
+            elif st["max_dd_pct"] > max_dd_limit:
+                status_lbl = "⚠️ 回撤超標"
+            else:
+                status_lbl = "🔬 觀察驗證中"
+
+            shadow_tracks.append(
+                {
+                    "strategy_id": sid,
+                    "label": spec["label"],
+                    "desc": spec["desc"],
+                    **st,
+                    "beats_primary_pnl": beats_pnl,
+                    "beats_primary_sharpe": beats_sharpe,
+                    "gate_races_ok": gate_races_ok,
+                    "gate_bets_ok": gate_bets_ok,
+                    "gate_dd_ok": gate_dd_ok,
+                    "gate_passed": gate_passed,
+                    "status_label": status_lbl,
+                }
+            )
+
+        cm = model_state.get("cumulative_metrics") or {}
+        races_learned = max(1, int(model_state.get("races_learned") or 0))
+        ll2 = float(cm.get("benter2_log_loss_sum") or 0.0) / races_learned
+        ll1 = float(cm.get("benter1_log_loss_sum") or 0.0) / races_learned
+        return {
+            "total_settled_races_all_time": total_settled_races,
+            "clean_races_since_fix": clean_races,
+            "gate": {
+                "target_races": target_races,
+                "target_bets": target_bets,
+                "max_dd_pct": max_dd_limit,
+                "clean_start_ts": clean_start_ts,
+                "initial_shadow_bankroll_hkd": shadow_init_bk,
+            },
+            "rolling_retrain": {
+                "archived_races": archived_races,
+                "rolled_races_cnt": int(getattr(self, "_v3_rolled_races_cnt", 0) or 0),
+                "delta_trees": len(getattr(self._v3_gbdt_delta, "trees", []) or []),
+                "micro_updates": int(getattr(self._v3_micro_head, "n_updates", 0) or 0),
+            },
+            "calibration": {
+                "races_learned": int(model_state.get("races_learned") or 0),
+                "avg_ll_benter2": round(ll2, 4),
+                "avg_ll_benter1": round(ll1, 4),
+                "ll_edge": round(ll1 - ll2, 4),
+                "top1_rate_pct": round(int(cm.get("top1_hits_benter2") or 0) / races_learned * 100.0, 1),
+                "top3_rate_pct": round(int(cm.get("top3_hits_benter2") or 0) / races_learned * 100.0, 1),
+                "quinella_rate_pct": round(int(cm.get("quinella_hits_benter2") or 0) / races_learned * 100.0, 1),
+            },
+            "primary_all_time": primary_all_stats,
+            "primary_clean_window": primary_clean_stats,
+            "pool_breakdown": pool_breakdown,
+            "shadow_tracks": shadow_tracks,
+        }
+
     def get_state(self) -> Dict[str, Any]:
         cfg = self.get_config()
         model_state = self.get_model_state()
@@ -6510,4 +7250,5 @@ class HkjcQuantEngine:
             "evolutions": evolutions,
             "telegram": self.get_telegram_config(mask_token=True),
             "telegram_logs": telegram_logs,
+            "analytics": self._build_cross_meeting_analytics(cfg, model_state),
         }
