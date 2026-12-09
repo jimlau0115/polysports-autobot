@@ -630,6 +630,25 @@ class PolySportsServer:
                 body = {}
             force_manual = bool(body.get("force_manual", False))
             placed = self.engine.hkjc.auto_place_paper_bets_for_open_races(force_manual=force_manual)
+            if placed:
+                locked_rid = str(placed[0].get("race_id") or "")
+                target_race = next((r for r in self.engine.hkjc.races if r["race_id"] == locked_rid), None)
+                tg_cfg = self.engine.hkjc.get_telegram_config(mask_token=True)
+                if (
+                    target_race
+                    and tg_cfg.get("enabled", True)
+                    and tg_cfg.get("auto_push_pre_race", True)
+                    and not self.engine.hkjc._has_final_locked_push(locked_rid)
+                ):
+                    msg_text = self.engine.hkjc.format_race_strategy_telegram_message(target_race)
+                    push_res = await self.engine.hkjc.send_telegram_message(
+                        text=msg_text,
+                        race_id=locked_rid,
+                        race_no=int(target_race.get("race_no") or 0),
+                        msg_type="PRE_RACE_FINAL_LOCK",
+                    )
+                    if push_res.get("status") in ("SENT", "QUEUED_PREVIEW"):
+                        self.engine.hkjc._locked_t5_race_ids.add(locked_rid)
             raw_state = self.engine.get_full_state()
             await self.broadcast_ws({"type": "STATE_UPDATE", "data": raw_state})
             return web.json_response(

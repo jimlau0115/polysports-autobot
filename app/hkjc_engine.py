@@ -8,7 +8,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from html import unescape
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import aiohttp
 import numpy as np
@@ -630,6 +630,8 @@ class HkjcQuantEngine:
         self._last_gql_sync_mono: float = 0.0
         self._sync_lock = asyncio.Lock()
         self._retrain_lock = threading.Lock()
+        self._locked_t5_race_ids: Set[str] = set()
+        self._tg_retry_after_mono: Dict[str, float] = {}
 
         # Load Benter 3.7 pretrained Listwise GBDT, Market-Residual GBDT, Set Attention & Dynamic Bayesian State-Space priors
         self._v3_artifact: Dict[str, Any] = {}
@@ -1250,8 +1252,6 @@ class HkjcQuantEngine:
                 "DELETE FROM hkjc_paper_bets WHERE status = 'OPEN' AND trigger_source = 'AUTO_KELLY'"
             )
         self._recompute_all_races()
-        if current.get("auto_paper_bet_enabled", True):
-            self.auto_place_paper_bets_for_open_races()
         return current
 
     def update_bankroll_hkd(self, target_equity_hkd: float) -> Dict[str, Any]:
@@ -2445,8 +2445,6 @@ class HkjcQuantEngine:
                         (r["race_id"],),
                     )
         self._recompute_all_races()
-        if self.get_config().get("auto_paper_bet_enabled", True):
-            self.auto_place_paper_bets_for_open_races()
         self.triple_trio = self._build_triple_trio_prediction()
 
     def _backfill_settled_race_from_lr_cache(
@@ -3844,12 +3842,33 @@ class HkjcQuantEngine:
             realized_pnl = float(row["realized_pnl"] or 0.0)
         return max(100.0, initial_bk + realized_pnl - open_stake)
 
+    _CLOSED_HKJC_RACE_STATUSES = ("CLOSED", "INTERIM", "RESULT", "FINALIZED", "ABANDONED", "CANCELLED", "VOID")
+
+    def _is_race_closed_or_finished(self, race: Dict[str, Any]) -> bool:
+        if race.get("status") == "SETTLED":
+            return True
+        if any(ru.get("_actual_final_pos") == 1 for ru in race.get("runners", [])):
+            return True
+        hkjc_st = str(race.get("hkjc_status") or "OPEN").upper()
+        return hkjc_st in self._CLOSED_HKJC_RACE_STATUSES
+
+    def _is_race_open_for_auto_bet(self, race: Dict[str, Any], cfg: Optional[Dict[str, Any]] = None) -> bool:
+        if cfg is None:
+            cfg = self.get_config()
+        if self._is_race_closed_or_finished(race):
+            return False
+        if not race.get("has_live_odds"):
+            return False
+        mins = _compute_minutes_to_post(race.get("post_time_iso", ""))
+        race["minutes_to_post"] = mins
+        late_win_mins = float(cfg.get("late_betting_window_minutes", 5.0))
+        return mins is not None and 0.0 <= mins <= late_win_mins
+
     def auto_place_paper_bets_for_open_races(self, force_manual: bool = False) -> List[Dict[str, Any]]:
         """
         Places optimal pre-race Paper Bets ONLY when:
-        1. The race is inside the 1–5 minute pre-post execution window (with live HKJC tote odds), OR
-        2. The race already has official HKJC results (for walk-forward backtest verification), OR
-        3. The user explicitly clicked the manual force-deploy button (`force_manual=True`).
+        1. The race has NOT closed/finished and is inside the 1–5 minute pre-post execution window (with live HKJC tote odds), OR
+        2. The user explicitly clicked the manual force-deploy button (`force_manual=True`) before the race closes/starts.
         """
         cfg = self.get_config()
         if not force_manual and not cfg.get("auto_paper_bet_enabled", True):
@@ -3860,24 +3879,22 @@ class HkjcQuantEngine:
         next_open = next((r for r in self.races if r["status"] != "SETTLED"), None)
         if not next_open:
             return []
+        if self._is_race_closed_or_finished(next_open):
+            return []
+        if not force_manual and not self._is_race_open_for_auto_bet(next_open, cfg):
+            return []
 
-        mins = _compute_minutes_to_post(next_open.get("post_time_iso", ""))
-        next_open["minutes_to_post"] = mins
-        has_official_result = any(ru.get("_actual_final_pos") == 1 for ru in next_open["runners"])
-        late_win_mins = float(cfg.get("late_betting_window_minutes", 5.0))
-
-        if not force_manual and not has_official_result:
-            # Do NOT lock in paper bets before HKJC opens live pools or more than 5 minutes before post time!
-            if not next_open.get("has_live_odds") or mins is None or mins > late_win_mins or mins < -3.0:
-                return []
-
-        return self._place_auto_bets_for_single_race(next_open, cfg)
+        return self._place_auto_bets_for_single_race(next_open, cfg, force_manual=force_manual)
 
     def _place_auto_bets_for_single_race(
-        self, race: Dict[str, Any], cfg: Optional[Dict[str, Any]] = None
+        self, race: Dict[str, Any], cfg: Optional[Dict[str, Any]] = None, force_manual: bool = False
     ) -> List[Dict[str, Any]]:
         if cfg is None:
             cfg = self.get_config()
+        if self._is_race_closed_or_finished(race):
+            return []
+        if not force_manual and not self._is_race_open_for_auto_bet(race, cfg):
+            return []
         model_ver = self.get_model_state()["version"]
         race_id = race["race_id"]
         race_no = race["race_no"]
@@ -3893,10 +3910,10 @@ class HkjcQuantEngine:
             existing_auto_count = sum(1 for r in existing_rows if r["trigger_source"] == "AUTO_KELLY")
             existing_stake_sum = sum(float(r["stake_hkd"] or 0.0) for r in existing_rows)
 
-        # Vulnerability #1 Fix: Strict Single-Lock Guard!
-        # Once AUTO_KELLY has locked its strategy for this race in the T-5m window, NEVER stack additional
-        # bets on subsequent 18-second odds syncs!
-        if existing_auto_count > 0 or (existing_keys and self._has_final_locked_push(race_id)):
+        # Strict Single-Lock Guard:
+        # Once AUTO_KELLY has locked its strategy for this race in the T-5m window (including 0-bet observation),
+        # NEVER stack or backfill additional bets on subsequent odds syncs!
+        if not force_manual and (existing_auto_count > 0 or self._is_race_strategy_locked(race_id)):
             return []
 
         bankroll = self._get_current_bankroll_hkd(cfg)
@@ -4163,14 +4180,6 @@ class HkjcQuantEngine:
                 f"第 {race['race_no']} 場 ({race['scheduled_time']}) 尚未完賽或馬會尚未公佈正式賽果，系統將於完賽後自動對比並升級。"
             )
 
-        # Ensure pre-race paper bets exist for this race before unlocking result
-        with self.db._connect() as conn:
-            cnt = conn.execute(
-                "SELECT COUNT(*) AS c FROM hkjc_paper_bets WHERE race_id = ?", (race["race_id"],)
-            ).fetchone()["c"]
-        if cnt == 0 and self.get_config().get("auto_paper_bet_enabled", True):
-            self._place_auto_bets_for_single_race(race)
-
         # 1. Extract Official HKJC Finishing Order, Dividends, Sectional Times & Stewards' Incidents
         outcome = self._extract_real_race_outcome(race)
         winner_no = outcome["winner_no"]
@@ -4343,14 +4352,12 @@ class HkjcQuantEngine:
         # & recompute with the NEWLY UPGRADED model!
         with self.db._connect() as conn:
             for rem_r in self.races:
-                if rem_r["status"] != "SETTLED" and not self._has_final_locked_push(rem_r["race_id"]):
+                if rem_r["status"] != "SETTLED" and not self._is_race_strategy_locked(rem_r["race_id"]):
                     conn.execute(
                         "DELETE FROM hkjc_paper_bets WHERE race_id = ? AND status = 'OPEN' AND trigger_source = 'AUTO_KELLY'",
                         (rem_r["race_id"],),
                     )
         self._recompute_all_races()
-        if self.get_config().get("auto_paper_bet_enabled", True):
-            self.auto_place_paper_bets_for_open_races()
         self.triple_trio = self._build_triple_trio_prediction()
 
         return {
@@ -5245,6 +5252,8 @@ class HkjcQuantEngine:
                     ("hkjc_model_state", json.dumps(init_state), utc_now_iso()),
                 )
 
+        self._locked_t5_race_ids.clear()
+        self._tg_retry_after_mono.clear()
         if reset_model_weights:
             self._v3_gbdt_delta = PlackettLuceGBDT()
             self._v3_rolled_races_cnt = 0
@@ -5256,8 +5265,6 @@ class HkjcQuantEngine:
             r["status"] = "BETTING_OPEN"
             r["settlement"] = None
         self._recompute_all_races()
-        if self.get_config().get("auto_paper_bet_enabled", True):
-            self.auto_place_paper_bets_for_open_races()
         self.triple_trio = self._build_triple_trio_prediction()
         return self.get_state()
 
@@ -5268,6 +5275,9 @@ class HkjcQuantEngine:
                 (race_id,),
             ).fetchone()
             return bool(row)
+
+    def _is_race_strategy_locked(self, race_id: str) -> bool:
+        return bool(race_id in self._locked_t5_race_ids or self._has_final_locked_push(race_id))
 
     def _has_post_race_result_push(self, race_id: str) -> bool:
         with self.db._connect() as conn:
@@ -5806,27 +5816,39 @@ class HkjcQuantEngine:
             await self.sync_live_hkjc_data(force_refresh_cards=False)
 
         # 1. Check if any race has just entered the 1–5 minute pre-post Golden Window
+        now_mono = time.monotonic()
         for r in list(self.races):
-            if r["status"] == "SETTLED":
+            if not self._is_race_open_for_auto_bet(r, cfg):
                 continue
-            has_res = any(ru.get("_actual_final_pos") == 1 for ru in r["runners"])
-            mins = _compute_minutes_to_post(r.get("post_time_iso", ""))
-            r["minutes_to_post"] = mins
-            if not has_res and r.get("has_live_odds") and mins is not None and 0.0 <= mins <= late_win_mins:
-                if not self._has_final_locked_push(r["race_id"]):
-                    # Force one immediate fresh HKJC GraphQL sync right inside the T-5m window
-                    await self.sync_live_hkjc_data(force_refresh_cards=False)
-                    target_race = next((x for x in self.races if x["race_id"] == r["race_id"]), r)
-                    self._place_auto_bets_for_single_race(target_race, cfg)
-                    tg_cfg = self.get_telegram_config(mask_token=True)
-                    if tg_cfg.get("enabled", True):
-                        msg_text = self.format_race_strategy_telegram_message(target_race)
-                        await self.send_telegram_message(
-                            text=msg_text,
-                            race_id=target_race["race_id"],
-                            race_no=int(target_race["race_no"]),
-                            msg_type="PRE_RACE_FINAL_LOCK",
-                        )
+            rid = r["race_id"]
+            if self._is_race_strategy_locked(rid):
+                continue
+            if now_mono < self._tg_retry_after_mono.get(rid, 0.0):
+                continue
+            # Force one immediate fresh HKJC GraphQL sync right inside the T-5m window if last sync was >= 3s ago
+            if time.monotonic() - self._last_gql_sync_mono >= 3.0:
+                await self.sync_live_hkjc_data(force_refresh_cards=False)
+            target_race = next((x for x in self.races if x["race_id"] == rid), r)
+            if not self._is_race_open_for_auto_bet(target_race, cfg):
+                continue
+            if cfg.get("auto_paper_bet_enabled", True) and self.meeting_info.get("is_local_hk", True):
+                self._place_auto_bets_for_single_race(target_race, cfg)
+            tg_cfg = self.get_telegram_config(mask_token=True)
+            if tg_cfg.get("enabled", True) and tg_cfg.get("auto_push_pre_race", True):
+                msg_text = self.format_race_strategy_telegram_message(target_race)
+                push_res = await self.send_telegram_message(
+                    text=msg_text,
+                    race_id=target_race["race_id"],
+                    race_no=int(target_race["race_no"]),
+                    msg_type="PRE_RACE_FINAL_LOCK",
+                )
+                if push_res.get("status") in ("SENT", "QUEUED_PREVIEW"):
+                    self._locked_t5_race_ids.add(rid)
+                    self._tg_retry_after_mono.pop(rid, None)
+                else:
+                    self._tg_retry_after_mono[rid] = time.monotonic() + 15.0
+            else:
+                self._locked_t5_race_ids.add(rid)
 
         # 2. Check if Triple Trio (3T) Leg 1 is within ~5 minutes of post time (0 <= mins <= 5.5m)
         if self.triple_trio and self.triple_trio.get("leg_races"):
@@ -6123,23 +6145,27 @@ class HkjcQuantEngine:
         next_open = next((r for r in self.races if r["status"] != "SETTLED"), None)
         if not next_open:
             return post_res
-        has_res = any(ru.get("_actual_final_pos") == 1 for ru in next_open["runners"])
-        mins = _compute_minutes_to_post(next_open.get("post_time_iso", ""))
-        late_win_mins = float(self.get_config().get("late_betting_window_minutes", 5.0))
-        # For live upcoming races, wait until the 1–5 minute pre-post window rather than pushing 25–30m early!
-        if not has_res:
-            if not next_open.get("has_live_odds") or mins is None or mins > late_win_mins or mins < 0.0:
-                return post_res
-            if self._has_final_locked_push(next_open["race_id"]):
-                return post_res
-            self._place_auto_bets_for_single_race(next_open, self.get_config())
+        cfg = self.get_config()
+        if not self._is_race_open_for_auto_bet(next_open, cfg):
+            return post_res
+        next_rid = next_open["race_id"]
+        if self._is_race_strategy_locked(next_rid):
+            return post_res
+        if cfg.get("auto_paper_bet_enabled", True) and self.meeting_info.get("is_local_hk", True):
+            self._place_auto_bets_for_single_race(next_open, cfg)
+        if tg_cfg.get("enabled", True) and tg_cfg.get("auto_push_pre_race", True):
             msg_text = self.format_race_strategy_telegram_message(next_open)
-            return await self.send_telegram_message(
+            pre_res = await self.send_telegram_message(
                 text=msg_text,
-                race_id=next_open.get("race_id", ""),
+                race_id=next_rid,
                 race_no=int(next_open.get("race_no") or 0),
                 msg_type="PRE_RACE_FINAL_LOCK",
             )
+            if pre_res.get("status") in ("SENT", "QUEUED_PREVIEW"):
+                self._locked_t5_race_ids.add(next_rid)
+                self._tg_retry_after_mono.pop(next_rid, None)
+            return pre_res
+        self._locked_t5_race_ids.add(next_rid)
         return post_res
 
     async def send_telegram_message(
@@ -6416,9 +6442,12 @@ class HkjcQuantEngine:
             if r["status"] == "SETTLED":
                 win_status = "SETTLED"
                 win_label = "🏁 已對比官方賽果並完成雙時間尺度自進化"
-            elif r["race_id"] in open_bet_race_ids or self._has_final_locked_push(r["race_id"]):
+            elif r["race_id"] in open_bet_race_ids or self._is_race_strategy_locked(r["race_id"]):
                 win_status = "LOCKED_IN_WINDOW"
                 win_label = "🔒 臨場 1–5 分鐘黃金窗口已鎖定最終策略（並已推播 TG）"
+            elif self._is_race_closed_or_finished(r) or (mins is not None and mins < 0.0):
+                win_status = "LOCKED_IN_WINDOW"
+                win_label = "🔒 賽事已開跑／封盤鎖定（待馬會公佈正式派彩後自動結算）"
             elif not r.get("has_live_odds"):
                 win_status = "PRE_POOL_OBSERVING"
                 win_label = f"⏳ 待馬會開售彩池（距開跑 {_format_minutes_countdown(mins)} · 將於開跑前 1–5 分鐘自動鎖單並推播 TG）"

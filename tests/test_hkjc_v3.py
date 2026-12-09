@@ -4,6 +4,7 @@ Covers feature contract, restart DB overlay recovery, scratching overround invar
 surface isolation, Monte Carlo dual-place damping, full-cov Kelly, rolling retrain & reset cleanup.
 """
 
+from datetime import datetime, timedelta, timezone
 import json
 import math
 import os
@@ -206,6 +207,133 @@ class TestHkjcQuantV3(unittest.TestCase):
 
             eng.meeting_info["is_local_hk"] = False
             self.assertEqual(eng.auto_place_paper_bets_for_open_races(force_manual=False), [])
+
+    def test_t5_zero_bet_lock_blocks_post_lock_and_post_time_phantom_bets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(os.path.join(tmp, "lock_guard.db"))
+            eng = HkjcQuantEngine(db)
+            eng.meeting_info = {
+                "date": "2026-12-09",
+                "venue_code": "HV",
+                "is_local_hk": True,
+            }
+
+            def _make_race(rid: str, rno: int, mins_offset: float, hkjc_status: str = "DECLARED"):
+                post_iso = (datetime.now(timezone.utc) + timedelta(minutes=mins_offset)).isoformat()
+                race_obj = {
+                    "race_id": rid,
+                    "race_no": rno,
+                    "race_name": f"測試讓賽 R{rno}",
+                    "scheduled_time": "21:10",
+                    "post_time_iso": post_iso,
+                    "venue_code": "HV",
+                    "surface": "草地 B 賽道",
+                    "going": "好地",
+                    "distance_m": 1200,
+                    "race_class": "第四班",
+                    "status": "BETTING_OPEN",
+                    "hkjc_status": hkjc_status,
+                    "has_live_odds": True,
+                    "runners": [
+                        {
+                            "horse_no": i + 1,
+                            "horse_code": f"L{rno}_{i}",
+                            "horse_name": f"Runner {i + 1}",
+                            "horse_name_ch": f"測試馬{i + 1}",
+                            "jockey": "潘頓" if i == 0 else f"騎師{i}",
+                            "trainer": "蔡約翰" if i == 0 else f"練馬師{i}",
+                            "draw": i + 1,
+                            "weight_lbs": 126,
+                            "allowance_lbs": 0,
+                            "rating": 55,
+                            "rating_delta": 0,
+                            "body_weight": 1100,
+                            "body_weight_delta": 0,
+                            "recent_positions": [2, 3, 4],
+                            "form_score": 0.4,
+                            "best_time_sec": 69.5,
+                            "best_time_str": "1.09.50",
+                            "days_since_last": 14,
+                            "gear_info": "B",
+                            "style_code": "ON_PACE",
+                            "style_label": "守好位",
+                            "gate_speed": 75,
+                            "sigma_hetero": 0.9,
+                            "censored_boost": 0.0,
+                            "trial_edge": 0.0,
+                            "intent_score": 0.1,
+                            "intent_label": "常規",
+                            "market_win_odds": 4.5 + i * 2.5,
+                            "market_place_odds": 1.7 + i * 0.4,
+                            "win_odds_drop_pct": 0.0,
+                            "pla_odds_drop_pct": 0.0,
+                            "qin_marginal_prob": 0.1,
+                            "odds_velocity": 0.0,
+                            "import_type": "PP",
+                        }
+                        for i in range(7)
+                    ],
+                }
+                eng._evaluate_race_models(race_obj, eng.get_model_state(), eng.get_config())
+                race_obj["runners"][0]["benter2_prob"] = 0.35
+                race_obj["runners"][0]["market_win_odds"] = 4.5
+                race_obj["runners"][0]["predicted_closing_odds"] = 4.5
+                race_obj["runners"][0]["win_ev_pct"] = 57.5
+                race_obj["runners"][0]["rec_win_stake_hkd"] = 500.0
+                return race_obj
+
+            # 1. Zero-bet T-5m lock test: PRE_RACE_FINAL_LOCK exists with 0 bets -> must never backfill later
+            r_locked = _make_race("HKJC-2026-12-09-HV-R6", 6, mins_offset=3.5, hkjc_status="DECLARED")
+            eng.races = [r_locked]
+            with db._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO hkjc_telegram_logs (
+                        race_id, race_no, msg_type, status, message_text, error_detail, created_at
+                    ) VALUES (?, ?, 'PRE_RACE_FINAL_LOCK', 'SENT', '本場無達標正期望值注項（建議觀望）', '', ?)
+                    """,
+                    (r_locked["race_id"], r_locked["race_no"], "2026-12-09T13:05:00Z"),
+                )
+            self.assertEqual(eng.auto_place_paper_bets_for_open_races(), [])
+            self.assertEqual(eng._place_auto_bets_for_single_race(r_locked), [])
+
+            # 2. Post-time / closed-pool / interim-result guard test
+            r_past = _make_race("HKJC-2026-12-09-HV-R7", 7, mins_offset=-2.0, hkjc_status="OPEN")
+            eng.races = [r_past]
+            self.assertEqual(eng.auto_place_paper_bets_for_open_races(), [])
+
+            r_closed = _make_race("HKJC-2026-12-09-HV-R8", 8, mins_offset=3.0, hkjc_status="CLOSED")
+            eng.races = [r_closed]
+            self.assertEqual(eng.auto_place_paper_bets_for_open_races(force_manual=False), [])
+            self.assertEqual(eng.auto_place_paper_bets_for_open_races(force_manual=True), [])
+
+            r_interim_pos = _make_race("HKJC-2026-12-09-HV-R9", 9, mins_offset=3.0, hkjc_status="OPEN")
+            r_interim_pos["runners"][0]["_actual_final_pos"] = 1
+            eng.races = [r_interim_pos]
+            self.assertEqual(eng.auto_place_paper_bets_for_open_races(), [])
+
+            # 3. Zero-bet settlement must not fabricate bets post-race
+            r_settle = _make_race("HKJC-2026-12-09-HV-R10", 10, mins_offset=-5.0, hkjc_status="RESULT")
+            for idx, ru in enumerate(r_settle["runners"]):
+                ru["_actual_final_pos"] = idx + 1
+            r_settle["_official_divs_raw"] = {"WIN": [{"winComb": "1", "div": "45.0"}]}
+            eng.races = [r_settle]
+            res = eng.settle_race_and_evolve(r_settle["race_id"], defer_retrain=True)
+            self.assertEqual(res["settled_bets"], [])
+            with db._connect() as conn:
+                cnt = conn.execute(
+                    "SELECT COUNT(*) AS c FROM hkjc_paper_bets WHERE race_id = ?",
+                    (r_settle["race_id"],),
+                ).fetchone()["c"]
+            self.assertEqual(cnt, 0)
+
+            # 4. Valid open race inside T-5m window places once and stays single-locked afterward
+            r_open = _make_race("HKJC-2026-12-09-HV-R11", 11, mins_offset=3.5, hkjc_status="DECLARED")
+            eng.races = [r_open]
+            placed = eng.auto_place_paper_bets_for_open_races()
+            self.assertGreaterEqual(len(placed), 1)
+            self.assertEqual(placed[0]["trigger_source"], "AUTO_KELLY")
+            self.assertEqual(eng.auto_place_paper_bets_for_open_races(), [])
 
 
 if __name__ == "__main__":
