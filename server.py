@@ -1,9 +1,6 @@
 import asyncio
-import hmac
 import json
 import os
-import sqlite3
-import tempfile
 from pathlib import Path
 from typing import Any, Dict, Optional, Set
 
@@ -159,44 +156,6 @@ class PolySportsServer:
                 "scan_count": self.engine.scan_count,
                 "active_data_source": self.engine.active_data_source,
             }
-        )
-
-    async def handle_admin_export_db(self, request: web.Request) -> web.StreamResponse:
-        expected = os.getenv("BACKUP_EXPORT_TOKEN", "").strip()
-        if len(expected) < 24:
-            return web.json_response({"ok": False, "error": "Backup export disabled"}, status=404)
-
-        auth_hdr = str(request.headers.get("Authorization", "")).strip()
-        provided = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else auth_hdr
-        if not provided:
-            provided = str(request.headers.get("X-Backup-Token", "")).strip()
-        if not provided or not hmac.compare_digest(provided, expected):
-            return web.json_response({"ok": False, "error": "Forbidden"}, status=403)
-
-        def _atomic_dump_bytes() -> bytes:
-            with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tf:
-                tmp_path = tf.name
-            try:
-                src_conn = sqlite3.connect(str(self.db.db_path), timeout=20.0)
-                dst_conn = sqlite3.connect(tmp_path)
-                try:
-                    src_conn.backup(dst_conn)
-                    dst_conn.commit()
-                finally:
-                    dst_conn.close()
-                    src_conn.close()
-                return Path(tmp_path).read_bytes()
-            finally:
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
-
-        raw_bytes = await asyncio.to_thread(_atomic_dump_bytes)
-        return web.Response(
-            body=raw_bytes,
-            content_type="application/octet-stream",
-            headers={"Content-Disposition": 'attachment; filename="polysports.db"'},
         )
 
     async def handle_get_state(self, request: web.Request) -> web.Response:
@@ -825,7 +784,6 @@ def create_app() -> web.Application:
     app.router.add_get("/", srv.handle_index)
     app.router.add_get("/hkjc", srv.handle_index)
     app.router.add_get("/api/health", srv.handle_health)
-    app.router.add_get("/api/admin/export-db", srv.handle_admin_export_db)
     app.router.add_post("/api/auth/login", srv.handle_auth_login)
     app.router.add_post("/api/auth/logout", srv.handle_auth_logout)
     app.router.add_post("/api/auth/password", srv.handle_auth_change_password)
