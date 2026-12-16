@@ -540,6 +540,29 @@ class TestHkjcQuantV3(unittest.TestCase):
             self.assertTrue(all(t["settled_bets"] >= 1 for t in an["shadow_tracks"]))
             self.assertEqual(len(an["pool_breakdown"]), 6)
 
+    def test_telegram_pre_race_message_includes_top3_win_probs_and_ev(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(os.path.join(tmp, "tg_top3.db"))
+            eng = HkjcQuantEngine(db)
+            eng.meeting_info = {"date": "2026-12-16", "venue_code": "HV", "is_local_hk": True}
+            race = {
+                "race_id": "HKJC-2026-12-16-HV-R4",
+                "race_no": 4,
+                "race_name": "跑馬地測試讓賽",
+                "runners": [
+                    {"horse_no": 3, "horse_name_ch": "飛快駿駒", "benter2_prob": 0.142, "market_win_odds": 6.5, "win_ev_pct": -7.7},
+                    {"horse_no": 7, "horse_name_ch": "金鑽之王", "benter2_prob": 0.284, "market_win_odds": 3.8, "win_ev_pct": 7.9},
+                    {"horse_no": 12, "horse_name_ch": "冷門黑馬", "benter2_prob": 0.055, "market_win_odds": 22.0, "win_ev_pct": 21.0},
+                    {"horse_no": 1, "horse_name_ch": "穩陣領放", "benter2_prob": 0.198, "market_win_odds": 4.5, "win_ev_pct": -10.9},
+                ],
+            }
+            msg = eng.format_race_strategy_telegram_message(race)
+            self.assertIn("🏆 模型勝率 Top 3 (Benter 3.7)：", msg)
+            self.assertIn("1. #7 金鑽之王 — 勝率 28.4%（賠率 3.8x｜EV +7.9%）", msg)
+            self.assertIn("2. #1 穩陣領放 — 勝率 19.8%（賠率 4.5x｜EV -10.9%）", msg)
+            self.assertIn("3. #3 飛快駿駒 — 勝率 14.2%（賠率 6.5x｜EV -7.7%）", msg)
+            self.assertNotIn("#12 冷門黑馬", msg)
+
 
 if __name__ == "__main__":
     unittest.main()

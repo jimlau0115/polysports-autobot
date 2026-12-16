@@ -6537,6 +6537,26 @@ class HkjcQuantEngine:
             else:
                 lines.append("• 本場無達標正期望值注項（建議觀望）")
 
+        runners = race.get("runners") or []
+        top3_runners = sorted(
+            [r for r in runners if r.get("benter2_prob") is not None],
+            key=lambda x: float(x.get("benter2_prob") or 0.0),
+            reverse=True,
+        )[:3]
+        if top3_runners:
+            lines.append("")
+            lines.append("🏆 模型勝率 Top 3 (Benter 3.7)：")
+            for rank_i, ru in enumerate(top3_runners, start=1):
+                h_no = ru.get("horse_no", "-")
+                h_name = str(ru.get("horse_name_ch") or ru.get("horse_name") or "").strip()
+                win_pct = float(ru.get("benter2_prob") or 0.0) * 100.0
+                m_odds = float(ru.get("market_win_odds") or 0.0)
+                odds_str = f"{m_odds:g}x" if m_odds > 0 else "-x"
+                ev_val = float(ru.get("win_ev_pct") or 0.0)
+                lines.append(
+                    f"{rank_i}. #{h_no} {h_name} — 勝率 {win_pct:.1f}%（賠率 {odds_str}｜EV {ev_val:+.1f}%）"
+                )
+
         return "\n".join(lines)
 
     def format_post_race_result_telegram_message(self, settle_result: Dict[str, Any]) -> str:
