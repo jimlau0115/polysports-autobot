@@ -287,8 +287,8 @@ class TestHkjcQuantV3(unittest.TestCase):
                 race_obj["runners"][0]["rec_win_stake_hkd"] = 500.0
                 return race_obj
 
-            # 1. Zero-bet T-5m lock test: PRE_RACE_FINAL_LOCK exists with 0 bets -> must never backfill later
-            r_locked = _make_race("HKJC-2026-12-09-HV-R6", 6, mins_offset=3.5, hkjc_status="DECLARED")
+            # 1. Zero-bet T-2.5m lock test: PRE_RACE_FINAL_LOCK exists with 0 bets -> must never backfill later
+            r_locked = _make_race("HKJC-2026-12-09-HV-R6", 6, mins_offset=2.0, hkjc_status="DECLARED")
             eng.races = [r_locked]
             with db._connect() as conn:
                 conn.execute(
@@ -302,17 +302,22 @@ class TestHkjcQuantV3(unittest.TestCase):
             self.assertEqual(eng.auto_place_paper_bets_for_open_races(), [])
             self.assertEqual(eng._place_auto_bets_for_single_race(r_locked), [])
 
+            # 1b. Outside T-2.5m window (e.g. 3.5m before post) must still wait and place nothing
+            r_early = _make_race("HKJC-2026-12-09-HV-R6B", 6, mins_offset=3.5, hkjc_status="DECLARED")
+            eng.races = [r_early]
+            self.assertEqual(eng.auto_place_paper_bets_for_open_races(), [])
+
             # 2. Post-time / closed-pool / interim-result guard test
             r_past = _make_race("HKJC-2026-12-09-HV-R7", 7, mins_offset=-2.0, hkjc_status="OPEN")
             eng.races = [r_past]
             self.assertEqual(eng.auto_place_paper_bets_for_open_races(), [])
 
-            r_closed = _make_race("HKJC-2026-12-09-HV-R8", 8, mins_offset=3.0, hkjc_status="CLOSED")
+            r_closed = _make_race("HKJC-2026-12-09-HV-R8", 8, mins_offset=2.0, hkjc_status="CLOSED")
             eng.races = [r_closed]
             self.assertEqual(eng.auto_place_paper_bets_for_open_races(force_manual=False), [])
             self.assertEqual(eng.auto_place_paper_bets_for_open_races(force_manual=True), [])
 
-            r_interim_pos = _make_race("HKJC-2026-12-09-HV-R9", 9, mins_offset=3.0, hkjc_status="OPEN")
+            r_interim_pos = _make_race("HKJC-2026-12-09-HV-R9", 9, mins_offset=2.0, hkjc_status="OPEN")
             r_interim_pos["runners"][0]["_actual_final_pos"] = 1
             eng.races = [r_interim_pos]
             self.assertEqual(eng.auto_place_paper_bets_for_open_races(), [])
@@ -332,13 +337,25 @@ class TestHkjcQuantV3(unittest.TestCase):
                 ).fetchone()["c"]
             self.assertEqual(cnt, 0)
 
-            # 4. Valid open race inside T-5m window places once and stays single-locked afterward
-            r_open = _make_race("HKJC-2026-12-09-HV-R11", 11, mins_offset=3.5, hkjc_status="DECLARED")
+            # 4. Valid open race inside T-2.5m window places once and stays single-locked afterward
+            r_open = _make_race("HKJC-2026-12-09-HV-R11", 11, mins_offset=2.0, hkjc_status="DECLARED")
             eng.races = [r_open]
             placed = eng.auto_place_paper_bets_for_open_races()
             self.assertGreaterEqual(len(placed), 1)
             self.assertEqual(placed[0]["trigger_source"], "AUTO_KELLY")
             self.assertEqual(eng.auto_place_paper_bets_for_open_races(), [])
+
+            # 5. Verify one-time migration upgrades legacy 5.0m saved config to 2.5m
+            with db._connect() as conn:
+                conn.execute("DELETE FROM settings WHERE key = 'hkjc_migrated_late_win_2p5m_v1'")
+                cfg_legacy = eng.get_config()
+                cfg_legacy["late_betting_window_minutes"] = 5.0
+                conn.execute(
+                    "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
+                    ("hkjc_config", json.dumps(cfg_legacy), "2026-12-16T00:00:00Z"),
+                )
+            eng_mig = HkjcQuantEngine(db)
+            self.assertAlmostEqual(float(eng_mig.get_config()["late_betting_window_minutes"]), 2.5, places=5)
 
     def test_local_results_11col_and_12col_parser_and_cleanup(self):
         self.assertTrue(_is_valid_in_running_str("6 7 1"))
@@ -439,7 +456,7 @@ class TestHkjcQuantV3(unittest.TestCase):
             eng.update_bankroll_hkd(2000.0)
             eng.meeting_info = {"date": "2026-12-09", "venue_code": "HV", "is_local_hk": True}
 
-            post_iso = (datetime.now(timezone.utc) + timedelta(minutes=3.5)).isoformat()
+            post_iso = (datetime.now(timezone.utc) + timedelta(minutes=2.0)).isoformat()
             race = {
                 "race_id": "HKJC-2026-12-09-HV-R1",
                 "race_no": 1,

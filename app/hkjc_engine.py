@@ -381,7 +381,7 @@ RESULT_MEETINGS_QUERY = """fragment racingFoPoolFragment on RacingFoPool {
 DEFAULT_HKJC_CONFIG: Dict[str, Any] = {
     "auto_paper_bet_enabled": True,
     "auto_live_settle_enabled": True,    # Automatically settles newly completed HKJC races
-    "late_betting_window_minutes": 5.0,  # Lock final betting strategy & push TG 1–5 minutes before post time
+    "late_betting_window_minutes": 2.5,  # Lock final betting strategy & push TG 2.5 minutes before post time
     "initial_bankroll_hkd": 100000.0,
     "kelly_fraction": 0.25,              # Quarter Kelly for optimal variance control
     "min_ev_win_pct": 5.0,               # Minimum +EV (%) for Win / Place
@@ -1425,6 +1425,25 @@ class HkjcQuantEngine:
                 conn.execute(
                     "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
                     ("hkjc_migrated_lr_inrunning_v1", utc_now_iso(), utc_now_iso()),
+                )
+
+            # One-time migration: narrow live T-5m lock window to T-2.5m for existing persisted hkjc_config
+            if not conn.execute("SELECT 1 FROM settings WHERE key = 'hkjc_migrated_late_win_2p5m_v1'").fetchone():
+                cfg_row_w = conn.execute("SELECT value FROM settings WHERE key = 'hkjc_config'").fetchone()
+                if cfg_row_w:
+                    try:
+                        cfg_w = json.loads(cfg_row_w["value"])
+                        if abs(float(cfg_w.get("late_betting_window_minutes", 5.0)) - 5.0) < 1e-6:
+                            cfg_w["late_betting_window_minutes"] = 2.5
+                            conn.execute(
+                                "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
+                                ("hkjc_config", json.dumps(cfg_w), utc_now_iso()),
+                            )
+                    except Exception:
+                        pass
+                conn.execute(
+                    "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
+                    ("hkjc_migrated_late_win_2p5m_v1", utc_now_iso(), utc_now_iso()),
                 )
 
             if not conn.execute("SELECT 1 FROM settings WHERE key = 'hkjc_shadow_baseline_meta'").fetchone():
@@ -2662,7 +2681,7 @@ class HkjcQuantEngine:
         # Audit Fix #1 + Late-Window Execution Rule:
         # Remove any premature OPEN AUTO_KELLY bets placed outside the 1–5 min pre-post window
         # while preserving bets that were locked inside the T-5m window!
-        late_win_mins = float(self.get_config().get("late_betting_window_minutes", 5.0))
+        late_win_mins = float(self.get_config().get("late_betting_window_minutes", 2.5))
         with self.db._connect() as conn:
             for r in self.races:
                 has_res = any(ru.get("_actual_final_pos") == 1 for ru in r["runners"])
@@ -4392,7 +4411,7 @@ class HkjcQuantEngine:
             return False
         mins = _compute_minutes_to_post(race.get("post_time_iso", ""))
         race["minutes_to_post"] = mins
-        late_win_mins = float(cfg.get("late_betting_window_minutes", 5.0))
+        late_win_mins = float(cfg.get("late_betting_window_minutes", 2.5))
         return mins is not None and 0.0 <= mins <= late_win_mins
 
     def auto_place_paper_bets_for_open_races(self, force_manual: bool = False) -> List[Dict[str, Any]]:
@@ -4570,7 +4589,7 @@ class HkjcQuantEngine:
             c_odds = runner["predicted_closing_odds"] if pool_type == "WIN" else runner["predicted_closing_place_odds"]
             ev = runner["win_ev_pct"] if pool_type == "WIN" else runner["place_ev_pct"]
             label = f"#{runner['horse_no']} {runner['horse_name_ch']} ({'位置' if pool_type == 'PLACE' else '獨贏'})"
-            rationale = "手動策略注單 — " + " ＋ ".join(runner.get("key_signals") or ["Benter 2.0 定價分析"])
+            rationale = "手動策略注單 — " + " ＋ ".join(runner.get("key_signals") or ["Benter 3.7 定價分析"])
         elif pool_type == "TRIO":
             parts = sorted({int(x.strip()) for x in re.split(r"[-,>]", selection_key) if x.strip().isdigit()})
             if len(parts) != 3:
@@ -5411,7 +5430,7 @@ class HkjcQuantEngine:
             flaws_and_fixes.append(
                 {
                     "category": "慢速結構層：實力熱門馬穩健兌現校準 (Slow Structural Layer)",
-                    "finding": f"頭號熱門 #{winner_no} {winner_runner['horse_name_ch']} ({winner_runner['market_win_odds']}倍) 順利勝出，Benter 2.0 賦予 {(winner_runner['benter2_prob']*100):.1f}% 勝率 (排第 {w_rank_b2})。",
+                    "finding": f"頭號熱門 #{winner_no} {winner_runner['horse_name_ch']} ({winner_runner['market_win_odds']}倍) 順利勝出，Benter 3.7 賦予 {(winner_runner['benter2_prob']*100):.1f}% 勝率 (排第 {w_rank_b2})。",
                     "action": f"結合離線多季先驗 ({model_state.get('offline_pretrained_races', 3850)} 場) 與本場 {pairwise_samples} 組配對梯度，平穩微調六大核心權重。",
                 }
             )
@@ -6290,7 +6309,7 @@ class HkjcQuantEngine:
             lines.append(f"💰 官方多寶：HK${jp_m:,.0f}萬｜頭獎估計派彩：HK${est_m:,.0f}萬")
 
         lines.append("")
-        lines.append("🧬 【Gu-Benter 2.0 分關膽拖心水】")
+        lines.append("🧬 【Gu-Benter 3.7 分關膽拖心水】")
         for idx, ld in enumerate(tt.get("legs_detail") or []):
             bal_l = bal["legs"][idx]
             core_l = core["legs"][idx]
@@ -6340,7 +6359,7 @@ class HkjcQuantEngine:
            and upgrades the model weights/biases for subsequent races!
         """
         cfg = self.get_config()
-        late_win_mins = float(cfg.get("late_betting_window_minutes", 5.0))
+        late_win_mins = float(cfg.get("late_betting_window_minutes", 2.5))
 
         for r in self.races:
             r["minutes_to_post"] = _compute_minutes_to_post(r.get("post_time_iso", ""))
@@ -6680,7 +6699,7 @@ class HkjcQuantEngine:
         old_v = comp.get("old_version", "-")
         new_v = comp.get("new_version", "-")
         w_rank2 = comp.get("winner_rank_benter2", "-")
-        lines.append(f"🧬 模型自進化：v{old_v} → v{new_v}（頭馬於 Benter 2.0 排第 {w_rank2} 位）")
+        lines.append(f"🧬 模型自進化：v{old_v} → v{new_v}（頭馬於 Benter 3.7 終盤排第 {w_rank2} 位）")
 
         return "\n".join(lines)
 
@@ -7194,7 +7213,8 @@ class HkjcQuantEngine:
 
         # Strip private internal keys (starting with '_') before serializing races to frontend
         open_bet_race_ids = {b["race_id"] for b in bets if b.get("status") == "OPEN"}
-        late_win_mins = float(cfg.get("late_betting_window_minutes", 5.0))
+        late_win_mins = float(cfg.get("late_betting_window_minutes", 2.5))
+        win_m_str = f"{late_win_mins:g}"
         clean_races = []
         for r in self.races:
             mins = _compute_minutes_to_post(r.get("post_time_iso", ""))
@@ -7204,19 +7224,19 @@ class HkjcQuantEngine:
                 win_label = "🏁 已對比官方賽果並完成雙時間尺度自進化"
             elif r["race_id"] in open_bet_race_ids or self._is_race_strategy_locked(r["race_id"]):
                 win_status = "LOCKED_IN_WINDOW"
-                win_label = "🔒 臨場 1–5 分鐘黃金窗口已鎖定最終策略（並已推播 TG）"
+                win_label = f"🔒 臨場開跑前 {win_m_str} 分鐘黃金窗口已鎖定最終策略（並已推播 TG）"
             elif self._is_race_closed_or_finished(r) or (mins is not None and mins < 0.0):
                 win_status = "LOCKED_IN_WINDOW"
                 win_label = "🔒 賽事已開跑／封盤鎖定（待馬會公佈正式派彩後自動結算）"
             elif not r.get("has_live_odds"):
                 win_status = "PRE_POOL_OBSERVING"
-                win_label = f"⏳ 待馬會開售彩池（距開跑 {_format_minutes_countdown(mins)} · 將於開跑前 1–5 分鐘自動鎖單並推播 TG）"
+                win_label = f"⏳ 待馬會開售彩池（距開跑 {_format_minutes_countdown(mins)} · 將於開跑前 {win_m_str} 分鐘自動鎖單並推播 TG）"
             elif mins is not None and mins > late_win_mins:
                 win_status = "OBSERVING_UNTIL_T5"
-                win_label = f"⏱️ 距開跑 {_format_minutes_countdown(mins)} · 暫定心水動態運算中（開跑前 1–5 分鐘自動鎖單並推播 TG）"
+                win_label = f"⏱️ 距開跑 {_format_minutes_countdown(mins)} · 暫定心水動態運算中（開跑前 {win_m_str} 分鐘自動鎖單並推播 TG）"
             else:
                 win_status = "IN_T5_WINDOW"
-                win_label = "🎯 已進入開跑前 1–5 分鐘黃金決策窗口（即時鎖定聰明錢與落飛）"
+                win_label = f"🎯 已進入開跑前 {win_m_str} 分鐘黃金決策窗口（即時鎖定聰明錢與落飛）"
 
             rc = {k: v for k, v in r.items() if not k.startswith("_")}
             rc["has_official_result"] = bool(

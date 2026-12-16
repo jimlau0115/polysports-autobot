@@ -714,7 +714,7 @@
       : `
         <div class="waiting-hero-box">
           <strong>第 ${race.race_no} 場尚未完賽（開跑時間 ${escapeHtml(race.scheduled_time)} HKT）</strong>
-          <p>${escapeHtml(race.execution_window_label || "將於開跑前 1–5 分鐘同步臨場聰明錢後自動鎖定注單。")}</p>
+          <p>${escapeHtml(race.execution_window_label || "將於開跑前 2.5 分鐘同步臨場聰明錢後自動鎖定注單。")}</p>
         </div>
       `;
 
@@ -1304,7 +1304,7 @@
     }
 
     if (filtered.length === 0) {
-      listEl.innerHTML = `<div class="empty-cell">目前無符合條件的策略注單。系統將於每場開跑前 1–5 分鐘同步最新落飛與聰明錢後自動鎖單。</div>`;
+      listEl.innerHTML = `<div class="empty-cell">目前無符合條件的策略注單。系統將於每場開跑前 2.5 分鐘同步最新落飛與聰明錢後自動鎖單。</div>`;
       return;
     }
 
@@ -1906,7 +1906,7 @@
         if (res.placed_count > 0) {
           showToast(`已於臨場黃金窗口鎖定 ${res.placed_count} 筆 +EV 凱利策略注單`);
         } else {
-          showToast("目前距開跑超過 5 分鐘（或彩池尚未開售），將於開跑前 1–5 分鐘自動鎖單並推播 Telegram");
+          showToast("目前距開跑超過 2.5 分鐘（或彩池尚未開售），將於開跑前 2.5 分鐘自動鎖單並推播 Telegram");
         }
       } catch (err) {
         showToast(`部署失敗：${err.message}`);
