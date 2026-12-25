@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -60,13 +61,39 @@ V3_FEATURE_NAMES: List[str] = [
     "dist_jump_norm",        # 38: Distance transition delta from last run ((curr - prev) / 400.0)
     "trainer_change",        # 39: 1.0 if runner switched stables since last official start else 0.0
     "import_pp_flag",        # 40: +1.0 for experienced PP import (<3 HK starts), -0.5 for unraced PPG/ISG (<2 starts), 0.0 otherwise
+    "jockey_eb_mu",          # 41: Separate EB Jockey market-excess skill
+    "trainer_eb_mu",         # 42: Separate EB Trainer market-excess skill
+    "class_delta",           # 43: Class rank change vs prior run (+ = class drop!)
+    "same_cd_top3_eb",       # 44: EB top-3 excess at same (venue, surf, dist_band)
+    "recent_margin_edge",    # 45: Recency-weighted beaten-lengths edge (last 5)
+    "field_size_norm",       # 46: (n_runners - 12.0) / 3.0
+    "bayes_mu_z",            # 47: Within-race Z-score of bayes_mu (col 2)
+    "form_score_z",          # 48: Within-race Z-score of form_score (col 4)
+    "variant_speed_fig_z",   # 49: Within-race Z-score of variant_speed_fig (col 37)
+    "last400_par_edge_z",    # 50: Within-race Z-score of last400_par_edge (col 5)
+    "jockey_eb_z",           # 51: Within-race Z-score of jockey_raw_win_eb (col 54)
+    "trainer_eb_z",          # 52: Within-race Z-score of trainer_raw_win_eb (col 56)
+    "horse_win_eb",          # 53: EB horse career win-excess over market
+    "jockey_raw_win_eb",     # 54: (j_wins + 2.5) / (j_starts + 30.0)
+    "jockey_raw_t3_eb",      # 55: (j_top3 + 7.5) / (j_starts + 30.0)
+    "trainer_raw_win_eb",    # 56: (t_wins + 3.5) / (t_starts + 40.0)
+    "trainer_raw_t3_eb",     # 57: (t_top3 + 10.5) / (t_starts + 40.0)
+    "horse_raw_win_eb",      # 58: (h_wins + 0.6) / (h_starts + 7.0)
+    "horse_raw_t3_eb",       # 59: (h_top3 + 1.8) / (h_starts + 7.0)
+    "horse_prev_mkt_ema",    # 60: Field-size-inv EMA of horse prior-race market log-prob
+    "horse_prev_mkt_ema_z",  # 61: Within-race Z-score of col 60
+    "abs_speed_fig",         # 62: Class-neutral track-variant & weight speed figure EMA
+    "abs_speed_fig_z",       # 63: Within-race Z-score of col 62
+    "draw_track_prior",      # 64: Pre-Val EB draw-win excess for venue/surf/dist/draw
+    "runs_in_90d_norm",      # 65: min(5, starts_in_last_90d) / 3.0
 ]
 
+V4_FEATURE_NAMES: List[str] = V3_FEATURE_NAMES
 NUM_V3_FEATURES = len(V3_FEATURE_NAMES)
-# Mask live-only / market columns (0: mkt_log_prob, 1: mkt_prob, 7: trial_edge, 8: odds_velocity, 9: cross_pool_ratio)
-# so PlackettLuceGBDT trains exclusively on 28 uniformly-populated historical features (zero Train-Serving Skew)!
+NUM_V4_FEATURES = NUM_V3_FEATURES
+# Mask market (0,1), live-only (7,8,9), AND SetAttention (24,25 — proved +0.00618 worse OOS)
 LIVE_MICRO_INDICES: Tuple[int, ...] = (7, 8, 9)
-GBDT_MASKED_INDICES: Tuple[int, ...] = (0, 1, 7, 8, 9)
+GBDT_MASKED_INDICES: Tuple[int, ...] = (0, 1, 7, 8, 9, 24, 25)
 V3_GBDT_FEATURE_INDICES: Tuple[int, ...] = tuple(i for i in range(NUM_V3_FEATURES) if i not in GBDT_MASKED_INDICES)
 
 
@@ -174,6 +201,83 @@ def compute_market_excess_residual(actual_pos: int, n_field: int, mkt_win_prob: 
     return ((n_safe + 1.0) / 2.0 - float(actual_pos)) / max(2.0, n_safe / 2.0) - (float(mkt_win_prob) - 1.0 / n_safe) * 2.5
 
 
+def parse_class_rank(race_class: str) -> float:
+    """Numeric HKJC class rank (lower = stronger class, higher = weaker class).
+    class_delta = curr_rank - prev_rank > 0 means a CLASS DROP."""
+    s = str(race_class or "").strip()
+    if not s:
+        return 5.5
+    if "一級賽" in s:
+        return 1.0
+    if "二級賽" in s:
+        return 1.5
+    if "三級賽" in s:
+        return 2.0
+    if "四歲" in s or "打吡" in s:
+        return 2.5
+    if "第一班" in s:
+        return 3.0
+    if "第二班" in s:
+        return 4.0
+    if "第三班" in s:
+        return 5.0
+    if "第四班" in s:
+        return 6.0
+    if "第五班" in s:
+        return 7.0
+    if "新馬" in s:
+        return 6.5
+    return 5.5
+
+
+def make_draw_prior_key(venue: str, surface: str, distance_m: int, draw: int) -> str:
+    surf_tag = "AWT" if "全天候" in (surface or "") else "TURF"
+    d = int(distance_m or 1200)
+    if venue == "ST" and surf_tag == "TURF" and d == 1000:
+        dist_band = "ST1000"
+    else:
+        _, dist_band = _surf_dist_bucket(surface, d)
+    dr = int(draw or 6)
+    if dr <= 1:
+        db = "1"
+    elif dr <= 4:
+        db = "2-4"
+    elif dr <= 8:
+        db = "5-8"
+    elif dr <= 11:
+        db = "9-11"
+    else:
+        db = "12+"
+    return f"{venue}|{surf_tag}|{dist_band}|{db}"
+
+
+def finalize_v4_race_matrix(X: np.ndarray) -> np.ndarray:
+    """Computes shared within-race relative Z-score & field-size features (cols 46..52, 61, 63)."""
+    n = X.shape[0]
+    if n == 0 or X.shape[1] < NUM_V4_FEATURES:
+        return X
+    X[:, 46] = (float(n) - 12.0) / 3.0
+    z_pairs = (
+        (2, 47),   # bayes_mu -> bayes_mu_z
+        (4, 48),   # form_score -> form_score_z
+        (37, 49),  # variant_speed_fig -> variant_speed_fig_z
+        (5, 50),   # last400_par_edge -> last400_par_edge_z
+        (54, 51),  # jockey_raw_win_eb -> jockey_eb_z (raw skill)
+        (56, 52),  # trainer_raw_win_eb -> trainer_eb_z (raw skill)
+        (60, 61),  # horse_prev_mkt_ema -> horse_prev_mkt_ema_z
+        (62, 63),  # abs_speed_fig -> abs_speed_fig_z
+    )
+    for src, dst in z_pairs:
+        col = X[:, src]
+        if float(np.ptp(col)) < 1e-5:
+            X[:, dst] = 0.0
+        else:
+            m = float(np.mean(col))
+            sd = max(1e-3, float(np.std(col)))
+            X[:, dst] = np.clip((col - m) / sd, -3.5, 3.5)
+    return X
+
+
 def assemble_v3_runner_vectors(
     bayes_prior: Dict[str, float],
     form_score: float,
@@ -201,8 +305,9 @@ def assemble_v3_runner_vectors(
     intraday_hot_hand: float,
     import_pp_flag: float,
     is_low_sample_newcomer: bool,
+    v4_extras: Optional[Dict[str, float]] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Single-source-of-truth builder returning (10-dim SetAttention token, 41-dim X_v3 feature vector)."""
+    """Single-source-of-truth builder returning (10-dim SetAttention token, 66-dim V4.1 feature vector)."""
     tok = np.array([
         gate_speed_z,
         draw_norm,
@@ -254,6 +359,23 @@ def assemble_v3_runner_vectors(
     x[38] = float(bayes_prior.get("dist_jump_norm", 0.0))
     x[39] = float(bayes_prior.get("trainer_change", 0.0))
     x[40] = float(import_pp_flag)
+    if v4_extras:
+        x[41] = float(v4_extras.get("jockey_eb_mu", 0.0))
+        x[42] = float(v4_extras.get("trainer_eb_mu", 0.0))
+        x[43] = float(v4_extras.get("class_delta", 0.0))
+        x[44] = float(v4_extras.get("same_cd_top3_eb", 0.0))
+        x[45] = float(v4_extras.get("recent_margin_edge", 0.0))
+        x[53] = float(v4_extras.get("horse_win_eb", 0.0))
+        x[54] = float(v4_extras.get("jockey_raw_win_eb", 2.5 / 30.0))
+        x[55] = float(v4_extras.get("jockey_raw_t3_eb", 7.5 / 30.0))
+        x[56] = float(v4_extras.get("trainer_raw_win_eb", 3.5 / 40.0))
+        x[57] = float(v4_extras.get("trainer_raw_t3_eb", 10.5 / 40.0))
+        x[58] = float(v4_extras.get("horse_raw_win_eb", 0.6 / 7.0))
+        x[59] = float(v4_extras.get("horse_raw_t3_eb", 1.8 / 7.0))
+        x[60] = float(v4_extras.get("horse_prev_mkt_ema", 0.0))
+        x[62] = float(v4_extras.get("abs_speed_fig", 0.0))
+        x[64] = float(v4_extras.get("draw_track_prior", 0.0))
+        x[65] = float(v4_extras.get("runs_in_90d_norm", 0.0))
     return tok, x
 
 
@@ -293,7 +415,18 @@ class DynamicBayesianStateTracker:
         self.sire_stats: Dict[str, Dict[str, float]] = {}
         self.horse_sectionals: Dict[str, List[Dict[str, Any]]] = {}
         self.horse_speed_figs: Dict[str, List[Any]] = {}
-        self.sectional_pars: Dict[str, Dict[str, float]] = {}
+        self.sectional_pars: Dict[str, Any] = {}
+        # V4.1 extended chronological trackers
+        self.jockey_stats: Dict[str, Dict[str, float]] = {}
+        self.trainer_stats: Dict[str, Dict[str, float]] = {}
+        self.horse_cd_stats: Dict[str, Dict[str, float]] = {}
+        self.horse_win_stats: Dict[str, Dict[str, float]] = {}
+        self.horse_margins: Dict[str, List[float]] = {}
+        self.horse_prev_mkt_ema: Dict[str, float] = {}
+        self.horse_abs_sf: Dict[str, List[float]] = {}
+        self.horse_run_dates: Dict[str, List[str]] = {}
+        self.last_class_rank: Dict[str, float] = {}
+        self.draw_track_priors: Dict[str, float] = {}
         if prior_state:
             self.load_dict(prior_state)
 
@@ -307,7 +440,19 @@ class DynamicBayesianStateTracker:
             k: [(dict(x) if isinstance(x, dict) else float(x)) for x in v]
             for k, v in self.horse_speed_figs.items()
         }
-        cloned.sectional_pars = {k: dict(v) for k, v in self.sectional_pars.items()}
+        cloned.sectional_pars = {
+            k: (dict(v) if isinstance(v, dict) else v) for k, v in self.sectional_pars.items()
+        }
+        cloned.jockey_stats = {k: dict(v) for k, v in self.jockey_stats.items()}
+        cloned.trainer_stats = {k: dict(v) for k, v in self.trainer_stats.items()}
+        cloned.horse_cd_stats = {k: dict(v) for k, v in self.horse_cd_stats.items()}
+        cloned.horse_win_stats = {k: dict(v) for k, v in self.horse_win_stats.items()}
+        cloned.horse_margins = {k: list(v) for k, v in self.horse_margins.items()}
+        cloned.horse_prev_mkt_ema = dict(self.horse_prev_mkt_ema)
+        cloned.horse_abs_sf = {k: list(v) for k, v in self.horse_abs_sf.items()}
+        cloned.horse_run_dates = {k: list(v) for k, v in self.horse_run_dates.items()}
+        cloned.last_class_rank = dict(self.last_class_rank)
+        cloned.draw_track_priors = dict(self.draw_track_priors)
         return cloned
 
     def export_dict(self) -> Dict[str, Any]:
@@ -318,6 +463,16 @@ class DynamicBayesianStateTracker:
             "horse_sectionals": self.horse_sectionals,
             "horse_speed_figs": self.horse_speed_figs,
             "sectional_pars": self.sectional_pars,
+            "jockey_stats": self.jockey_stats,
+            "trainer_stats": self.trainer_stats,
+            "horse_cd_stats": self.horse_cd_stats,
+            "horse_win_stats": self.horse_win_stats,
+            "horse_margins": self.horse_margins,
+            "horse_prev_mkt_ema": self.horse_prev_mkt_ema,
+            "horse_abs_sf": self.horse_abs_sf,
+            "horse_run_dates": self.horse_run_dates,
+            "last_class_rank": self.last_class_rank,
+            "draw_track_priors": self.draw_track_priors,
         }
 
     def load_dict(self, data: Dict[str, Any]) -> None:
@@ -332,7 +487,138 @@ class DynamicBayesianStateTracker:
             for k, v in (data.get("horse_speed_figs") or {}).items()
         }
         self.sectional_pars = {
-            str(k): dict(v) for k, v in (data.get("sectional_pars") or {}).items()
+            str(k): (dict(v) if isinstance(v, dict) else v) for k, v in (data.get("sectional_pars") or {}).items()
+        }
+        self.jockey_stats = {str(k): dict(v) for k, v in (data.get("jockey_stats") or {}).items()}
+        self.trainer_stats = {str(k): dict(v) for k, v in (data.get("trainer_stats") or {}).items()}
+        self.horse_cd_stats = {str(k): dict(v) for k, v in (data.get("horse_cd_stats") or {}).items()}
+        self.horse_win_stats = {str(k): dict(v) for k, v in (data.get("horse_win_stats") or {}).items()}
+        self.horse_margins = {str(k): [float(x) for x in v] for k, v in (data.get("horse_margins") or {}).items()}
+        self.horse_prev_mkt_ema = {str(k): float(v) for k, v in (data.get("horse_prev_mkt_ema") or {}).items()}
+        self.horse_abs_sf = {str(k): [float(x) for x in v] for k, v in (data.get("horse_abs_sf") or {}).items()}
+        self.horse_run_dates = {str(k): [str(x) for x in v] for k, v in (data.get("horse_run_dates") or {}).items()}
+        self.last_class_rank = {str(k): float(v) for k, v in (data.get("last_class_rank") or {}).items()}
+        self.draw_track_priors = {str(k): float(v) for k, v in (data.get("draw_track_priors") or {}).items()}
+
+    def predict_v4_extras(
+        self,
+        horse_code: str,
+        trainer: str,
+        jockey: str,
+        venue_code: str,
+        surface: str,
+        distance_m: int,
+        race_class: str,
+        draw: int = 6,
+        race_date: str = "",
+    ) -> Dict[str, float]:
+        j_rec = self.jockey_stats.get(jockey) if jockey else None
+        if j_rec and j_rec.get("starts", 0.0) >= 1.0:
+            n_j = float(j_rec["starts"])
+            jw = float(j_rec["wins"])
+            jt3 = float(j_rec["top3"])
+            ex_jw = jw - float(j_rec["exp_wins"])
+            ex_jt3 = jt3 - float(j_rec["exp_top3"])
+            j_eb = max(-0.35, min(0.35, (ex_jw * 1.5 + ex_jt3 * 0.6) / (n_j + 35.0)))
+            j_raw_w = (jw + 2.5) / (n_j + 30.0)
+            j_raw_t3 = (jt3 + 7.5) / (n_j + 30.0)
+        else:
+            j_eb = 0.0
+            j_raw_w = 2.5 / 30.0
+            j_raw_t3 = 7.5 / 30.0
+
+        t_rec = self.trainer_stats.get(trainer) if trainer else None
+        if t_rec and t_rec.get("starts", 0.0) >= 1.0:
+            n_t = float(t_rec["starts"])
+            tw = float(t_rec["wins"])
+            tt3 = float(t_rec["top3"])
+            ex_tw = tw - float(t_rec["exp_wins"])
+            ex_tt3 = tt3 - float(t_rec["exp_top3"])
+            t_eb = max(-0.35, min(0.35, (ex_tw * 1.5 + ex_tt3 * 0.6) / (n_t + 45.0)))
+            t_raw_w = (tw + 3.5) / (n_t + 40.0)
+            t_raw_t3 = (tt3 + 10.5) / (n_t + 40.0)
+        else:
+            t_eb = 0.0
+            t_raw_w = 3.5 / 40.0
+            t_raw_t3 = 10.5 / 40.0
+
+        curr_cr = parse_class_rank(race_class)
+        prev_cr = self.last_class_rank.get(horse_code) if horse_code else None
+        cls_delta = max(-2.5, min(2.5, curr_cr - float(prev_cr))) if prev_cr is not None else 0.0
+
+        surf_tag, dist_band = _surf_dist_bucket(surface, distance_m)
+        cd_key = f"{horse_code}|{venue_code}|{surf_tag}|{dist_band}"
+        cd_rec = self.horse_cd_stats.get(cd_key) if horse_code else None
+        if cd_rec and cd_rec.get("starts", 0.0) >= 1.0:
+            cd_eb = max(
+                -0.35,
+                min(0.35, (float(cd_rec["top3"]) - float(cd_rec["exp_top3"])) / (float(cd_rec["starts"]) + 4.0)),
+            )
+        else:
+            cd_eb = 0.0
+
+        m_hist = self.horse_margins.get(horse_code) if horse_code else None
+        if m_hist:
+            ws = [0.72 ** i for i in range(len(m_hist))]
+            m_edge = sum(w * v for w, v in zip(ws, m_hist)) / max(1e-6, sum(ws))
+        else:
+            m_edge = 0.0
+
+        hw_rec = self.horse_win_stats.get(horse_code) if horse_code else None
+        if hw_rec and hw_rec.get("starts", 0.0) >= 1.0:
+            nh = float(hw_rec["starts"])
+            h_wins = float(hw_rec["wins"])
+            h_t3 = float(hw_rec.get("top3", 0.0))
+            hw_eb = max(-0.30, min(0.35, (h_wins - float(hw_rec["exp_wins"])) / (nh + 8.0)))
+            h_raw_w = (h_wins + 0.6) / (nh + 7.0)
+            h_raw_t3 = (h_t3 + 1.8) / (nh + 7.0)
+        else:
+            hw_eb = 0.0
+            h_raw_w = 0.6 / 7.0
+            h_raw_t3 = 1.8 / 7.0
+
+        prev_mkt_ema = float(self.horse_prev_mkt_ema.get(horse_code, 0.0)) if horse_code else 0.0
+
+        asf_hist = self.horse_abs_sf.get(horse_code) if horse_code else None
+        if asf_hist:
+            aw_base = [0.55, 0.30, 0.15, 0.08, 0.05][: len(asf_hist)]
+            abs_sf_val = sum(w * v for w, v in zip(aw_base, asf_hist)) / max(1e-6, sum(aw_base))
+        else:
+            abs_sf_val = 0.0
+
+        draw_key = make_draw_prior_key(venue_code, surface, distance_m, draw)
+        draw_prior_val = float(self.draw_track_priors.get(draw_key, 0.0))
+
+        runs_90d = 0
+        if horse_code and race_date:
+            rd_list = self.horse_run_dates.get(horse_code) or []
+            if rd_list:
+                try:
+                    d_now = datetime.strptime(race_date, "%Y-%m-%d")
+                    for rd_s in rd_list:
+                        if 0 < (d_now - datetime.strptime(rd_s, "%Y-%m-%d")).days <= 90:
+                            runs_90d += 1
+                except Exception:
+                    pass
+        runs_90d_norm = min(5, runs_90d) / 3.0
+
+        return {
+            "jockey_eb_mu": round(j_eb, 5),
+            "trainer_eb_mu": round(t_eb, 5),
+            "class_delta": round(cls_delta, 4),
+            "same_cd_top3_eb": round(cd_eb, 5),
+            "recent_margin_edge": round(m_edge, 4),
+            "horse_win_eb": round(hw_eb, 5),
+            "jockey_raw_win_eb": round(j_raw_w, 5),
+            "jockey_raw_t3_eb": round(j_raw_t3, 5),
+            "trainer_raw_win_eb": round(t_raw_w, 5),
+            "trainer_raw_t3_eb": round(t_raw_t3, 5),
+            "horse_raw_win_eb": round(h_raw_w, 5),
+            "horse_raw_t3_eb": round(h_raw_t3, 5),
+            "horse_prev_mkt_ema": round(prev_mkt_ema, 4),
+            "abs_speed_fig": round(abs_sf_val, 4),
+            "draw_track_prior": round(draw_prior_val, 5),
+            "runs_in_90d_norm": round(runs_90d_norm, 4),
         }
 
     def predict_prior(
@@ -669,6 +955,86 @@ class DynamicBayesianStateTracker:
                 )
                 del sf_list[6:]
 
+        # ---- V4.1 extended entity & horse updates ----
+        curr_cr = parse_class_rank(str(race_meta.get("race_class") or ""))
+        race_surf_tag_v4, race_dist_band_v4 = _surf_dist_bucket(surface, dist_m)
+        log_unif = math.log(1.0 / n_field)
+        for o in runners_outcomes:
+            pos = int(o.get("finish_pos", 99) or 99)
+            if pos > n_field + 2:
+                continue
+            hc = str(o.get("horse_code") or "").strip()
+            trainer = str(o.get("trainer") or "").strip()
+            jockey = str(o.get("jockey") or "").strip()
+            mkt_p = float(o.get("mkt_win_prob") or (1.0 / n_field))
+            beaten_l = float(o.get("beaten_lengths") or max(0.0, (pos - 1) * 1.1))
+            exp_t3 = min(0.90, mkt_p * (2.6 if n_field >= 7 else 1.8))
+            is_w = 1.0 if pos == 1 else 0.0
+            is_t3 = 1.0 if pos <= 3 else 0.0
+
+            if jockey:
+                jr = self.jockey_stats.setdefault(
+                    jockey, {"starts": 0.0, "wins": 0.0, "top3": 0.0, "exp_wins": 0.0, "exp_top3": 0.0}
+                )
+                jr["starts"] += 1.0
+                jr["wins"] += is_w
+                jr["top3"] += is_t3
+                jr["exp_wins"] += mkt_p
+                jr["exp_top3"] += exp_t3
+
+            if trainer:
+                tr = self.trainer_stats.setdefault(
+                    trainer, {"starts": 0.0, "wins": 0.0, "top3": 0.0, "exp_wins": 0.0, "exp_top3": 0.0}
+                )
+                tr["starts"] += 1.0
+                tr["wins"] += is_w
+                tr["top3"] += is_t3
+                tr["exp_wins"] += mkt_p
+                tr["exp_top3"] += exp_t3
+
+            if hc:
+                cd_key = f"{hc}|{venue_code}|{race_surf_tag_v4}|{race_dist_band_v4}"
+                cr = self.horse_cd_stats.setdefault(
+                    cd_key, {"starts": 0.0, "top3": 0.0, "exp_top3": 0.0}
+                )
+                cr["starts"] += 1.0
+                cr["top3"] += is_t3
+                cr["exp_top3"] += exp_t3
+
+                hw = self.horse_win_stats.setdefault(
+                    hc, {"starts": 0.0, "wins": 0.0, "top3": 0.0, "exp_wins": 0.0}
+                )
+                hw["starts"] += 1.0
+                hw["wins"] += is_w
+                hw["top3"] += is_t3
+                hw["exp_wins"] += mkt_p
+
+                m_score = max(-1.2, min(1.0, (3.5 - beaten_l) / 4.5))
+                mh = self.horse_margins.setdefault(hc, [])
+                mh.insert(0, round(m_score, 4))
+                del mh[5:]
+
+                rel_mkt = max(-3.0, min(2.5, math.log(max(1e-4, mkt_p)) - log_unif))
+                if hc in self.horse_prev_mkt_ema:
+                    self.horse_prev_mkt_ema[hc] = round(0.65 * self.horse_prev_mkt_ema[hc] + 0.35 * rel_mkt, 4)
+                else:
+                    self.horse_prev_mkt_ema[hc] = round(rel_mkt, 4)
+
+                abs_sf = o.get("abs_speed_fig")
+                if abs_sf is not None:
+                    al = self.horse_abs_sf.setdefault(hc, [])
+                    al.insert(0, round(max(-2.5, min(2.5, float(abs_sf))), 4))
+                    del al[5:]
+
+                if race_date:
+                    rd = self.horse_run_dates.setdefault(hc, [])
+                    if race_date not in rd:
+                        rd.insert(0, race_date)
+                    del rd[6:]
+
+                if race_meta.get("race_class"):
+                    self.last_class_rank[hc] = curr_cr
+
 
 # ---------------------------------------------------------------------------
 # 2. Permutation-Equivariant 2-Head Set Attention (Decoupled AdamW Backprop)
@@ -935,18 +1301,26 @@ class PlackettLuceGBDT:
         self.trees = list(d.get("trees") or [])
 
     @staticmethod
+    def _eval_node_mask(node: Dict[str, Any], x: np.ndarray, idx_mask: np.ndarray, out: np.ndarray) -> None:
+        if "leaf" in node:
+            out[idx_mask] = node["leaf"]
+            return
+        col = x[:, node["feat"]]
+        thr = node["thresh"]
+        left_m = idx_mask & (col <= thr)
+        right_m = idx_mask & (~(col <= thr))
+        if np.any(left_m):
+            PlackettLuceGBDT._eval_node_mask(node["left"], x, left_m, out)
+        if np.any(right_m):
+            PlackettLuceGBDT._eval_node_mask(node["right"], x, right_m, out)
+
+    @staticmethod
     def _predict_tree_batch(tree: Dict[str, Any], x: np.ndarray) -> np.ndarray:
         n = x.shape[0]
+        if n == 0:
+            return np.zeros(0, dtype=np.float64)
         out = np.empty(n, dtype=np.float64)
-        for i in range(n):
-            node = tree
-            row = x[i]
-            while "leaf" not in node:
-                if row[node["feat"]] <= node["thresh"]:
-                    node = node["left"]
-                else:
-                    node = node["right"]
-            out[i] = node["leaf"]
+        PlackettLuceGBDT._eval_node_mask(tree, x, np.ones(n, dtype=bool), out)
         return out
 
     def predict_residual(self, x: np.ndarray) -> np.ndarray:
@@ -958,63 +1332,72 @@ class PlackettLuceGBDT:
             res += lr * self._predict_tree_batch(tr, x)
         return res
 
-    def _fit_tree(
+    def _fit_tree_binned(
         self,
-        x: np.ndarray,
-        grad: np.ndarray,
-        hess: np.ndarray,
+        xb_node: np.ndarray,
+        g_node: np.ndarray,
+        h_node: np.ndarray,
+        feat_edges: List[np.ndarray],
+        feat_subset: np.ndarray,
+        cand_feats: List[int],
         depth: int,
         max_depth: int,
         min_child_hess: float,
         l2_reg: float,
-        max_bins: int = 16,
     ) -> Dict[str, Any]:
-        sum_g = float(np.sum(grad))
-        sum_h = float(np.sum(hess))
+        sum_g = float(np.sum(g_node))
+        sum_h = float(np.sum(h_node))
         leaf_val = -sum_g / (sum_h + l2_reg)
-        if depth >= max_depth or x.shape[0] < 20 or sum_h < 2.0 * min_child_hess:
+        if depth >= max_depth or xb_node.shape[0] < 24 or sum_h < 2.0 * min_child_hess:
             return {"leaf": round(leaf_val, 6)}
 
         parent_score = (sum_g * sum_g) / (sum_h + l2_reg)
         best_gain = 1e-4
-        best_feat = -1
-        best_thresh = 0.0
+        best_local_f = -1
+        best_bin = -1
 
-        n_feats = x.shape[1]
-        feat_candidates = V3_GBDT_FEATURE_INDICES if n_feats == NUM_V3_FEATURES else range(n_feats)
-        qs = np.linspace(0.08, 0.92, max_bins)
-        for f in feat_candidates:
-            col = x[:, f]
-            # Strict Noise-Feature Guard: never split on constant or 1e-14 floating-point dust!
-            if float(np.ptp(col)) < 1e-4:
+        for lf in feat_subset:
+            edges = feat_edges[lf]
+            n_bins = len(edges) + 1
+            if n_bins <= 1:
                 continue
-            uniq_thresh = np.unique(np.quantile(col, qs))
-            if uniq_thresh.size <= 1:
+            bins = xb_node[:, lf]
+            hg = np.bincount(bins, weights=g_node, minlength=n_bins)
+            hh = np.bincount(bins, weights=h_node, minlength=n_bins)
+            gl = np.cumsum(hg[:-1])
+            hl = np.cumsum(hh[:-1])
+            gr = sum_g - gl
+            hr = sum_h - hl
+            valid = (hl >= min_child_hess) & (hr >= min_child_hess)
+            if not np.any(valid):
                 continue
-            for thr in uniq_thresh:
-                left_mask = col <= thr
-                hl = float(np.sum(hess[left_mask]))
-                hr = sum_h - hl
-                if hl < min_child_hess or hr < min_child_hess:
-                    continue
-                gl = float(np.sum(grad[left_mask]))
-                gr = sum_g - gl
-                gain = (gl * gl) / (hl + l2_reg) + (gr * gr) / (hr + l2_reg) - parent_score
-                if gain > best_gain:
-                    best_gain = gain
-                    best_feat = f
-                    best_thresh = float(thr)
+            gains = (gl * gl) / (hl + l2_reg) + (gr * gr) / (hr + l2_reg) - parent_score
+            gains = np.where(valid, gains, -1.0)
+            b_idx = int(np.argmax(gains))
+            b_gain = float(gains[b_idx])
+            if b_gain > best_gain:
+                best_gain = b_gain
+                best_local_f = int(lf)
+                best_bin = b_idx
 
-        if best_feat < 0:
+        if best_local_f < 0:
             return {"leaf": round(leaf_val, 6)}
 
-        left_mask = x[:, best_feat] <= best_thresh
-        right_mask = ~left_mask
+        orig_feat = int(cand_feats[best_local_f])
+        thresh = float(feat_edges[best_local_f][best_bin])
+        left_m = xb_node[:, best_local_f] <= best_bin
+        right_m = ~left_m
         return {
-            "feat": int(best_feat),
-            "thresh": round(best_thresh, 6),
-            "left": self._fit_tree(x[left_mask], grad[left_mask], hess[left_mask], depth + 1, max_depth, min_child_hess, l2_reg, max_bins),
-            "right": self._fit_tree(x[right_mask], grad[right_mask], hess[right_mask], depth + 1, max_depth, min_child_hess, l2_reg, max_bins),
+            "feat": orig_feat,
+            "thresh": round(thresh, 6),
+            "left": self._fit_tree_binned(
+                xb_node[left_m], g_node[left_m], h_node[left_m],
+                feat_edges, feat_subset, cand_feats, depth + 1, max_depth, min_child_hess, l2_reg,
+            ),
+            "right": self._fit_tree_binned(
+                xb_node[right_m], g_node[right_m], h_node[right_m],
+                feat_edges, feat_subset, cand_feats, depth + 1, max_depth, min_child_hess, l2_reg,
+            ),
         }
 
     @staticmethod
@@ -1055,10 +1438,13 @@ class PlackettLuceGBDT:
         l2_reg: float = 28.0,
         min_child_hess: float = 12.0,
         subsample: float = 0.85,
+        colsample: float = 0.75,
+        max_bins: int = 24,
         beta_mkt: float = 0.0,
         seed: int = 42,
         init_train_scores: Optional[List[np.ndarray]] = None,
         init_val_scores: Optional[List[np.ndarray]] = None,
+        early_stop_rounds: int = 16,
     ) -> Dict[str, Any]:
         rng = np.random.default_rng(seed)
         self.beta_mkt = float(beta_mkt)
@@ -1067,6 +1453,38 @@ class PlackettLuceGBDT:
 
         if not train_races:
             return {"best_trees": 0, "train_win_ll": 0.0, "val_win_ll": 0.0}
+
+        n_feats = train_races[0][0].shape[1]
+        cand_feats_raw = list(V3_GBDT_FEATURE_INDICES) if n_feats == NUM_V3_FEATURES else list(range(n_feats))
+        X_full = np.vstack([r[0] for r in train_races])
+        active_feats: List[int] = []
+        feat_edges: List[np.ndarray] = []
+        xb_cols: List[np.ndarray] = []
+        qs = np.linspace(1.0 / max_bins, 1.0 - 1.0 / max_bins, max_bins - 1)
+        for f in cand_feats_raw:
+            col = X_full[:, f]
+            # Strict Noise-Feature Guard: never split on constant or floating-point dust
+            if float(np.ptp(col)) < 1e-4:
+                continue
+            edges = np.unique(np.quantile(col, qs))
+            if edges.size == 0:
+                continue
+            active_feats.append(f)
+            feat_edges.append(edges)
+            xb_cols.append(np.digitize(col, edges, right=True).astype(np.uint8))
+
+        n_active = len(active_feats)
+        if n_active == 0:
+            return {"best_trees": 0, "train_win_ll": 0.0, "val_win_ll": 0.0}
+
+        xb_all = np.column_stack(xb_cols)
+        race_slices: List[Tuple[int, int]] = []
+        cursor = 0
+        for r in train_races:
+            nr = r[0].shape[0]
+            race_slices.append((cursor, cursor + nr))
+            cursor += nr
+        n_total_rows = cursor
 
         if init_train_scores is not None and len(init_train_scores) == len(train_races):
             train_scores = [self.beta_mkt * r[1].copy() + np.asarray(init_train_scores[i], dtype=np.float64) for i, r in enumerate(train_races)]
@@ -1077,8 +1495,14 @@ class PlackettLuceGBDT:
         else:
             val_scores = [self.beta_mkt * r[1].copy() for r in (val_races or [])]
 
-        best_val_ll = float("inf")
-        best_n_trees = 0
+        X_val_all = np.vstack([r[0] for r in val_races]) if val_races else None
+        val_slices: List[Tuple[int, int]] = []
+        if val_races:
+            vc = 0
+            for r in val_races:
+                nr = r[0].shape[0]
+                val_slices.append((vc, vc + nr))
+                vc += nr
 
         def eval_win_ll(races_list, scores_list) -> float:
             if not races_list:
@@ -1089,40 +1513,45 @@ class PlackettLuceGBDT:
                 tot += -math.log(max(1e-8, float(p[int(ord_idx[0])])))
             return tot / len(races_list)
 
-        if val_races:
-            best_val_ll = eval_win_ll(val_races, val_scores)
+        best_val_ll = eval_win_ll(val_races, val_scores) if val_races else float("inf")
+        best_n_trees = 0
+        n_col_pick = max(1, int(round(n_active * colsample)))
+        all_feat_idx = np.arange(n_active)
 
         for t_idx in range(n_trees):
-            x_blocks = []
-            g_blocks = []
-            h_blocks = []
-            for idx_r, (x_r, _, ord_idx) in enumerate(train_races):
+            g_all = np.zeros(n_total_rows, dtype=np.float64)
+            h_all = np.zeros(n_total_rows, dtype=np.float64)
+            row_mask = np.zeros(n_total_rows, dtype=bool)
+            for idx_r, (_, _, ord_idx) in enumerate(train_races):
                 if subsample < 1.0 and rng.random() > subsample:
                     continue
+                s0, s1 = race_slices[idx_r]
                 _, g_r, h_r = self.plackett_luce_grad_hess(train_scores[idx_r], ord_idx, top_k=3)
-                x_blocks.append(x_r)
-                g_blocks.append(g_r)
-                h_blocks.append(h_r)
+                g_all[s0:s1] = g_r
+                h_all[s0:s1] = h_r
+                row_mask[s0:s1] = True
 
-            if not x_blocks:
+            if not np.any(row_mask):
                 continue
-            x_all = np.vstack(x_blocks)
-            g_all = np.concatenate(g_blocks)
-            h_all = np.concatenate(h_blocks)
-
-            tree = self._fit_tree(x_all, g_all, h_all, 0, max_depth, min_child_hess, l2_reg)
+            feat_sub = rng.choice(all_feat_idx, size=n_col_pick, replace=False) if n_col_pick < n_active else all_feat_idx
+            tree = self._fit_tree_binned(
+                xb_all[row_mask], g_all[row_mask], h_all[row_mask],
+                feat_edges, feat_sub, active_feats, 0, max_depth, min_child_hess, l2_reg,
+            )
             self.trees.append(tree)
 
-            for idx_r, (x_r, _, _) in enumerate(train_races):
-                train_scores[idx_r] += learning_rate * self._predict_tree_batch(tree, x_r)
-            if val_races:
-                for idx_r, (x_r, _, _) in enumerate(val_races):
-                    val_scores[idx_r] += learning_rate * self._predict_tree_batch(tree, x_r)
+            tr_upd = learning_rate * self._predict_tree_batch(tree, X_full)
+            for idx_r, (s0, s1) in enumerate(race_slices):
+                train_scores[idx_r] += tr_upd[s0:s1]
+            if val_races and X_val_all is not None:
+                va_upd = learning_rate * self._predict_tree_batch(tree, X_val_all)
+                for idx_r, (s0, s1) in enumerate(val_slices):
+                    val_scores[idx_r] += va_upd[s0:s1]
                 v_ll = eval_win_ll(val_races, val_scores)
                 if v_ll < best_val_ll - 1e-5:
                     best_val_ll = v_ll
                     best_n_trees = t_idx + 1
-                elif (t_idx + 1) - best_n_trees >= 12:
+                elif (t_idx + 1) - best_n_trees >= early_stop_rounds:
                     break
 
         if val_races and 0 < best_n_trees < len(self.trees):

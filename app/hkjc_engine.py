@@ -25,6 +25,7 @@ from app.benter3_model import (
     compute_market_excess_residual,
     detect_gear_change,
     encode_going_wetness,
+    finalize_v4_race_matrix,
     lookup_sectional_par,
     make_par_key,
     optimize_portfolio_kelly,
@@ -394,23 +395,23 @@ DEFAULT_HKJC_CONFIG: Dict[str, Any] = {
 }
 
 DEFAULT_MODEL_STATE: Dict[str, Any] = {
-    "version": "3.7.0",
+    "version": "4.1.0",
     "generation": 0,
     "races_learned": 0,
-    "offline_pretrained_races": 1101,          # 真實過去兩馬季 (2025/26-26/27) 112賽日 1,101場＋13,893筆單馬歷史評分預訓練
-    "offline_pretrained_pairs": 312400,        # 離線預訓練 Plackett-Luce Listwise 成對比較樣本數
+    "offline_pretrained_races": 2847,          # 4個馬季 (2023/24-26/27) 295賽日 2,847場＋2,681匹單馬完整生涯預訓練
+    "offline_pretrained_pairs": 815000,        # 離線預訓練 Plackett-Luce Listwise 成對比較樣本數
     "weights": {
         "w_fundamental": 0.25,      # GBDT基本面 + 最佳時間速指 + 檔位×路程非線性效用 + 動態貝葉斯μ
-        "w_pace_iia": 0.18,         # Set Transformer跨馬Attention步速互動 + 當日跑道實時偏差
+        "w_pace_iia": 0.18,         # 步速互動 + 當日跑道實時偏差
         "w_nlp_censored": 0.17,     # 競賽事件受阻免責 + 官方分段末段/蝕位 + 試閘/晨操狀態
         "w_intent": 0.16,           # 王牌馬 + Empirical Bayes騎練協同 + 減分落班 + 首戴配備
         "w_hetero_mc": 0.12,        # 異方差潛在表現分佈 + 萬次蒙地卡羅位置/連環彩模擬
         "w_microstructure": 0.12,   # T-15m臨場賠率流速 + 跨彩池聰明錢比值 + 官方落飛幅度
     },
-    "v3_gbdt_weight": 0.08,         # Stage-2 GBDT殘差融合權重 (與離線 Stage-2 錨點同步)
-    "v3_attn_weight": 0.04,         # Stage-2 SetCrossHorseAttention交互融合權重
-    "theta_2": 0.81,                # Posterior MC 2nd-place entropy calibration
-    "theta_3": 0.71,                # Posterior MC 3rd-place entropy calibration
+    "v3_gbdt_weight": -0.06,        # V4.1 Stage-2 SmartGap 權重 (1.04*mkt - 0.06*fund_gbdt，OOS t=-2.12)
+    "v3_attn_weight": 0.0,          # V4.1 已停用 SetAttention (實證拉差 +0.00618 LL)
+    "theta_2": 0.875,               # Pre-OOS fitted Lo-Bacon-Shone 2nd-place entropy
+    "theta_3": 0.803,               # Pre-OOS fitted Lo-Bacon-Shone 3rd-place entropy
     "day_draw_bias": 0.0,           # Fast Intraday Layer: 當日作用跑道彎道檔位偏差
     "day_draw_bias_turf": 0.0,      # 草地專用當日彎道檔位偏差
     "day_draw_bias_awt": 0.0,       # 全天候泥地專用當日彎道檔位偏差
@@ -658,6 +659,16 @@ SHADOW_STRATEGY_SPECS: List[Dict[str, Any]] = [
         "ev_pair_mode": True,
         "satellite_min_ev": 22.0,
     },
+    {
+        "strategy_id": "S4_SMARTGAP_QIN_MIDPLA",
+        "label": "S4 聰明錢甜區軌",
+        "desc": "V4.1 SmartGap · QIN/中價PLA甜區 · 跨池實時溢價 · 禁FCT/TRI",
+        "kelly_fraction": 0.25,
+        "floor_trigger": 2.5,
+        "ev_pair_mode": True,
+        "smartgap_d2_mode": True,
+        "satellite_min_ev": 999.0,
+    },
 ]
 
 
@@ -803,7 +814,7 @@ class HkjcQuantEngine:
         self._v3_gbdt_delta = PlackettLuceGBDT()
         self._v3_rolled_races_cnt: int = 0
         self._v3_micro_head = OnlineMicrostructureHead()
-        self._v3_stage2: Dict[str, float] = {"gamma_mkt": 0.996, "gamma_fund": 0.04, "gamma_res": 0.10, "gamma_attn": 0.04, "gamma_comp": 0.45, "inv_temp": 1.0}
+        self._v3_stage2: Dict[str, float] = {"gamma_mkt": 1.04, "gamma_fund": -0.06, "gamma_res": 0.0, "gamma_attn": 0.0, "gamma_comp": 0.14, "inv_temp": 1.0}
         self.bayes_tracker = DynamicBayesianStateTracker()
         self._load_v3_artifacts()
 
@@ -845,38 +856,68 @@ class HkjcQuantEngine:
 
     def _select_bayes_tracker_for_date(self, meeting_date: str) -> None:
         """
-        Ensures strict zero-leakage: historical evaluations on 2026-11-25 or 2026-11-29
-        load Bayesian state strictly from BEFORE 2026-11-25; future live meetings (>2026-11-29)
-        start with the full chronological Bayesian state through 2026-11-29.
+        Ensures strict zero-leakage: historical evaluations <= 2026-11-29 load pre-1125 state;
+        live meetings after `corpus_last_date` start from full chronological state + DB overlays.
         """
         if not self._v3_artifact:
             return
+        corpus_last_date = str(self._v3_artifact.get("corpus_last_date") or "2026-11-29")
         if meeting_date and meeting_date <= "2026-11-29" and self._v3_artifact.get("bayesian_tracker_pre_1125"):
             self.bayes_tracker.load_dict(self._v3_artifact["bayesian_tracker_pre_1125"])
         else:
             if self._v3_artifact.get("bayesian_tracker_live"):
                 self.bayes_tracker.load_dict(self._v3_artifact["bayesian_tracker_live"])
-            # Overlay any live SQLite persisted post-2026-11-29 state (survives cloud restarts!)
-            self._overlay_bayes_state_from_db(min_date="2026-11-30")
+            # Overlay any live SQLite persisted state strictly after corpus_last_date (survives restarts!)
+            self._overlay_bayes_state_from_db(min_date_exclusive=corpus_last_date)
 
-    def _overlay_bayes_state_from_db(self, min_date: str = "") -> None:
-        """Loads persisted 5D Bayesian horse state, TJ/Sire synergy & archived retraining overrides from SQLite."""
+    def _overlay_bayes_state_from_db(self, min_date: str = "", min_date_exclusive: str = "") -> None:
+        """Loads persisted 5D Bayesian horse state, V4.1 entity stats & archived retraining overrides from SQLite."""
+        def _keep_dt(dt_s: str) -> bool:
+            if min_date_exclusive and str(dt_s or "") <= min_date_exclusive:
+                return False
+            if min_date and str(dt_s or "") < min_date:
+                return False
+            return True
+
         try:
             with self.db._connect() as conn:
                 try:
                     h_rows = conn.execute("SELECT * FROM hkjc_horse_bayesian_state").fetchall()
                     for row in h_rows:
-                        if min_date and str(row["last_race_date"] or "") < min_date:
+                        if not _keep_dt(str(row["last_race_date"] or "")):
                             continue
+                        hc = row["horse_code"]
                         h_st = json.loads(row["state_json"])
                         sf_saved = h_st.pop("_speed_figs", None)
-                        self.bayes_tracker.horses[row["horse_code"]] = h_st
+                        cd_saved = h_st.pop("_horse_cd", None)
+                        win_saved = h_st.pop("_horse_win", None)
+                        mg_saved = h_st.pop("_horse_margins", None)
+                        pme_saved = h_st.pop("_prev_mkt_ema", None)
+                        asf_saved = h_st.pop("_abs_sf", None)
+                        rd_saved = h_st.pop("_run_dates", None)
+                        lcr_saved = h_st.pop("_last_class_rank", None)
+                        self.bayes_tracker.horses[hc] = h_st
                         if isinstance(sf_saved, list):
-                            self.bayes_tracker.horse_speed_figs[row["horse_code"]] = [
+                            self.bayes_tracker.horse_speed_figs[hc] = [
                                 (dict(x) if isinstance(x, dict) else float(x)) for x in sf_saved
                             ]
+                        if isinstance(cd_saved, dict):
+                            for ck, cv in cd_saved.items():
+                                self.bayes_tracker.horse_cd_stats[ck] = dict(cv)
+                        if isinstance(win_saved, dict):
+                            self.bayes_tracker.horse_win_stats[hc] = dict(win_saved)
+                        if isinstance(mg_saved, list):
+                            self.bayes_tracker.horse_margins[hc] = [float(x) for x in mg_saved]
+                        if pme_saved is not None:
+                            self.bayes_tracker.horse_prev_mkt_ema[hc] = float(pme_saved)
+                        if isinstance(asf_saved, list):
+                            self.bayes_tracker.horse_abs_sf[hc] = [float(x) for x in asf_saved]
+                        if isinstance(rd_saved, list):
+                            self.bayes_tracker.horse_run_dates[hc] = [str(x) for x in rd_saved]
+                        if lcr_saved is not None:
+                            self.bayes_tracker.last_class_rank[hc] = float(lcr_saved)
                         if row["sectionals_json"]:
-                            self.bayes_tracker.horse_sectionals[row["horse_code"]] = json.loads(row["sectionals_json"])
+                            self.bayes_tracker.horse_sectionals[hc] = json.loads(row["sectionals_json"])
                 except Exception as exc:
                     logger.warning("Failed overlaying hkjc_horse_bayesian_state: %s", exc)
 
@@ -885,7 +926,7 @@ class HkjcQuantEngine:
                     for row in t_rows:
                         tj_st = json.loads(row["stats_json"])
                         eff_dt = str(tj_st.get("_last_date") or row["updated_at"] or "")
-                        if min_date and eff_dt < min_date:
+                        if not _keep_dt(eff_dt):
                             continue
                         self.bayes_tracker.tj_stats[row["tj_key"]] = tj_st
                 except Exception as exc:
@@ -896,11 +937,26 @@ class HkjcQuantEngine:
                     for row in s_rows:
                         sr_st = json.loads(row["stats_json"])
                         eff_dt = str(sr_st.get("_last_date") or row["updated_at"] or "")
-                        if min_date and eff_dt < min_date:
+                        if not _keep_dt(eff_dt):
                             continue
                         self.bayes_tracker.sire_stats[row["sire_name"]] = sr_st
                 except Exception as exc:
                     logger.warning("Failed overlaying hkjc_sire_synergy: %s", exc)
+
+                try:
+                    e_rows = conn.execute("SELECT * FROM hkjc_entity_stats").fetchall()
+                    for row in e_rows:
+                        if not _keep_dt(str(row["last_race_date"] or "")):
+                            continue
+                        et = str(row["entity_type"])
+                        en = str(row["entity_name"])
+                        st = json.loads(row["stats_json"])
+                        if et == "jockey":
+                            self.bayes_tracker.jockey_stats[en] = st
+                        elif et == "trainer":
+                            self.bayes_tracker.trainer_stats[en] = st
+                except Exception as exc:
+                    logger.warning("Failed overlaying hkjc_entity_stats: %s", exc)
 
                 try:
                     r_gbdt = conn.execute("SELECT value FROM settings WHERE key = 'hkjc_v3_rolled_gbdt'").fetchone()
@@ -1020,32 +1076,36 @@ class HkjcQuantEngine:
                 split_idx = max(35, min(len(valid_items) - 10, int(len(valid_items) * 0.80)))
                 tr_slice = valid_items[:split_idx]
                 va_slice = valid_items[split_idx:]
-                attn_tr = [{"X": it[0], "tokens": it[3], "ord_idx": it[2]} for it in tr_slice]
-                attn_va = [{"X": it[0], "tokens": it[3], "ord_idx": it[2]} for it in va_slice]
-
-                base_attn_val_loss = 0.0
-                for it in attn_va:
-                    sa_b, _ = self._v3_attn.forward(it["tokens"])
-                    bf = 0.65 * it["X"][:, 2] + 0.55 * it["X"][:, 4] + 0.30 * it["X"][:, 5]
-                    l_b, _, _ = PlackettLuceGBDT.plackett_luce_grad_hess(bf + sa_b, it["ord_idx"], top_k=3)
-                    base_attn_val_loss += l_b
-                base_attn_val_loss /= max(1, len(attn_va))
-
-                cand_attn = SetCrossHorseAttention(self._v3_attn.export_dict(), d_in=10)
-                a_fit = cand_attn.fit_analytical_adamw(attn_tr, val_items=attn_va, epochs=10, lr=0.004, weight_decay=0.002)
-                active_attn = cand_attn if (a_fit.get("best_epoch", 0) > 0 and float(a_fit.get("val_pl", 999.0)) < base_attn_val_loss) else self._v3_attn
-
-                for it in valid_items:
-                    sa, cg = active_attn.forward(it[3])
-                    it[0][:, 24] = sa
-                    it[0][:, 25] = cg
+                use_attn = abs(float(self._v3_stage2.get("gamma_attn", 0.0))) > 1e-6
+                if use_attn:
+                    attn_tr = [{"X": it[0], "tokens": it[3], "ord_idx": it[2]} for it in tr_slice]
+                    attn_va = [{"X": it[0], "tokens": it[3], "ord_idx": it[2]} for it in va_slice]
+                    base_attn_val_loss = 0.0
+                    for it in attn_va:
+                        sa_b, _ = self._v3_attn.forward(it["tokens"])
+                        bf = 0.65 * it["X"][:, 2] + 0.55 * it["X"][:, 4] + 0.30 * it["X"][:, 5]
+                        l_b, _, _ = PlackettLuceGBDT.plackett_luce_grad_hess(bf + sa_b, it["ord_idx"], top_k=3)
+                        base_attn_val_loss += l_b
+                    base_attn_val_loss /= max(1, len(attn_va))
+                    cand_attn = SetCrossHorseAttention(self._v3_attn.export_dict(), d_in=10)
+                    a_fit = cand_attn.fit_analytical_adamw(attn_tr, val_items=attn_va, epochs=10, lr=0.004, weight_decay=0.002)
+                    active_attn = cand_attn if (a_fit.get("best_epoch", 0) > 0 and float(a_fit.get("val_pl", 999.0)) < base_attn_val_loss) else self._v3_attn
+                    for it in valid_items:
+                        sa, cg = active_attn.forward(it[3])
+                        it[0][:, 24] = sa
+                        it[0][:, 25] = cg
+                else:
+                    active_attn = self._v3_attn
+                    for it in valid_items:
+                        it[0][:, 24] = 0.0
+                        it[0][:, 25] = 0.0
 
                 base_model = self._v3_gbdt_base if self._v3_gbdt_base.trees else self._v3_gbdt
                 res_model = getattr(self, "_v3_res_gbdt", None)
-                eff_gm = float(self._v3_stage2.get("gamma_mkt", 0.996))
-                eff_gf = float(self._v3_stage2.get("gamma_fund", 0.04))
-                eff_gr = float(self._v3_stage2.get("gamma_res", 0.10))
-                eff_ga = float(self._v3_stage2.get("gamma_attn", 0.04))
+                eff_gm = float(self._v3_stage2.get("gamma_mkt", 1.04))
+                eff_gf = float(self._v3_stage2.get("gamma_fund", -0.06))
+                eff_gr = float(self._v3_stage2.get("gamma_res", 0.0))
+                eff_ga = float(self._v3_stage2.get("gamma_attn", 0.0))
 
                 def _stage2_base_logits(it_tuple):
                     X_i, mlp_i, _, _, _ = it_tuple
@@ -1103,8 +1163,10 @@ class HkjcQuantEngine:
         updated_tj_keys: List[str],
         updated_sires: List[str],
         race_date: str,
+        updated_jockeys: Optional[List[str]] = None,
+        updated_trainers: Optional[List[str]] = None,
     ) -> None:
-        """Persists post-race 5D Bayesian state, Empirical Bayes TJ & Sire synergy stats to SQLite."""
+        """Persists post-race 5D Bayesian state, V4.1 horse/entity stats & TJ/Sire synergy to SQLite."""
         now = utc_now_iso()
         try:
             with self.db._connect() as conn:
@@ -1114,6 +1176,21 @@ class HkjcQuantEngine:
                     h_payload = dict(self.bayes_tracker.horses[hc])
                     if hc in self.bayes_tracker.horse_speed_figs:
                         h_payload["_speed_figs"] = self.bayes_tracker.horse_speed_figs[hc]
+                    cd_sub = {k: v for k, v in self.bayes_tracker.horse_cd_stats.items() if k.startswith(f"{hc}|")}
+                    if cd_sub:
+                        h_payload["_horse_cd"] = cd_sub
+                    if hc in self.bayes_tracker.horse_win_stats:
+                        h_payload["_horse_win"] = self.bayes_tracker.horse_win_stats[hc]
+                    if hc in self.bayes_tracker.horse_margins:
+                        h_payload["_horse_margins"] = self.bayes_tracker.horse_margins[hc]
+                    if hc in self.bayes_tracker.horse_prev_mkt_ema:
+                        h_payload["_prev_mkt_ema"] = self.bayes_tracker.horse_prev_mkt_ema[hc]
+                    if hc in self.bayes_tracker.horse_abs_sf:
+                        h_payload["_abs_sf"] = self.bayes_tracker.horse_abs_sf[hc]
+                    if hc in self.bayes_tracker.horse_run_dates:
+                        h_payload["_run_dates"] = self.bayes_tracker.horse_run_dates[hc]
+                    if hc in self.bayes_tracker.last_class_rank:
+                        h_payload["_last_class_rank"] = self.bayes_tracker.last_class_rank[hc]
                     conn.execute(
                         """
                         INSERT OR REPLACE INTO hkjc_horse_bayesian_state (
@@ -1146,6 +1223,18 @@ class HkjcQuantEngine:
                         "INSERT OR REPLACE INTO hkjc_sire_synergy (sire_name, stats_json, updated_at) VALUES (?, ?, ?)",
                         (sr, json.dumps(sr_payload, ensure_ascii=False), now),
                     )
+                for jk in (updated_jockeys or []):
+                    if jk and jk in self.bayes_tracker.jockey_stats:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO hkjc_entity_stats (entity_type, entity_name, stats_json, last_race_date, updated_at) VALUES (?, ?, ?, ?, ?)",
+                            ("jockey", jk, json.dumps(self.bayes_tracker.jockey_stats[jk], ensure_ascii=False), race_date, now),
+                        )
+                for tr in (updated_trainers or []):
+                    if tr and tr in self.bayes_tracker.trainer_stats:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO hkjc_entity_stats (entity_type, entity_name, stats_json, last_race_date, updated_at) VALUES (?, ?, ?, ?, ?)",
+                            ("trainer", tr, json.dumps(self.bayes_tracker.trainer_stats[tr], ensure_ascii=False), race_date, now),
+                        )
         except Exception as exc:
             logger.warning("Failed persisting Bayesian stats to SQLite: %s", exc)
 
@@ -1331,6 +1420,24 @@ class HkjcQuantEngine:
                     UNIQUE(strategy_id, race_id, pool_type, selection_key)
                 );
                 CREATE INDEX IF NOT EXISTS idx_hkjc_shadow_strat_race ON hkjc_shadow_bets(strategy_id, race_id);
+
+                CREATE TABLE IF NOT EXISTS hkjc_entity_stats (
+                    entity_type TEXT NOT NULL,
+                    entity_name TEXT NOT NULL,
+                    stats_json TEXT NOT NULL,
+                    last_race_date TEXT DEFAULT '',
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (entity_type, entity_name)
+                );
+
+                CREATE TABLE IF NOT EXISTS hkjc_live_odds_checkpoints (
+                    race_id TEXT NOT NULL,
+                    bucket_label TEXT NOT NULL,
+                    mins_to_post REAL,
+                    snapshot_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (race_id, bucket_label)
+                );
                 """
             )
             # Pre-seed hkjc_live_cache and hkjc_horse_incidents from bundled snapshot on fresh cloud volume
@@ -1398,12 +1505,14 @@ class HkjcQuantEngine:
                 try:
                     ms_existing = json.loads(row_m["value"])
                     ver_s = str(ms_existing.get("version", ""))
-                    if ver_s.startswith("2.") or ver_s.startswith("3."):
+                    if ver_s.startswith(("2.", "3.", "4.")):
                         gen_n = int(ms_existing.get("generation", 0))
-                        if ver_s < "3.7":
-                            ms_existing["version"] = f"3.7.{gen_n}"
+                        if ver_s < "4.1":
+                            ms_existing["version"] = f"4.1.{gen_n}"
                             ms_existing["v3_gbdt_weight"] = DEFAULT_MODEL_STATE["v3_gbdt_weight"]
                             ms_existing["v3_attn_weight"] = DEFAULT_MODEL_STATE["v3_attn_weight"]
+                            ms_existing["theta_2"] = DEFAULT_MODEL_STATE["theta_2"]
+                            ms_existing["theta_3"] = DEFAULT_MODEL_STATE["theta_3"]
                             for k_iso in (
                                 "day_draw_bias", "day_draw_bias_turf", "day_draw_bias_awt",
                                 "day_pace_bias", "day_pace_bias_turf", "day_pace_bias_awt",
@@ -1411,6 +1520,7 @@ class HkjcQuantEngine:
                             ):
                                 ms_existing.setdefault(k_iso, 0.0)
                         ms_existing["offline_pretrained_races"] = DEFAULT_MODEL_STATE["offline_pretrained_races"]
+                        ms_existing["offline_pretrained_pairs"] = DEFAULT_MODEL_STATE["offline_pretrained_pairs"]
                         ms_existing["updated_at"] = utc_now_iso()
                         conn.execute(
                             "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
@@ -1993,6 +2103,46 @@ class HkjcQuantEngine:
                         """,
                         (race_id, race_id),
                     )
+                    # Record persistent T15 / T5 / T2P5 real multi-pool odds checkpoints for V4.2 cross-pool training
+                    bucket_lbl = ""
+                    if mins_post is not None:
+                        if 11.0 <= mins_post <= 18.0:
+                            bucket_lbl = "T15"
+                        elif 3.8 <= mins_post <= 6.5:
+                            bucket_lbl = "T5"
+                        elif 0.5 <= mins_post <= 3.0:
+                            bucket_lbl = "T2P5"
+                    if bucket_lbl:
+                        def _top_pairs(pool_key: str, lim: int) -> Dict[str, float]:
+                            pairs_raw: List[Tuple[str, float]] = []
+                            for nd in r_pools.get(pool_key, {}).get("oddsNodes") or []:
+                                ps = [p for p in str(nd.get("combString", "")).split(",") if p.isdigit()]
+                                if len(ps) == 2:
+                                    try:
+                                        ov = float(nd.get("oddsValue") or 0.0)
+                                        if ov > 1.0:
+                                            k_p = f"{ps[0]}>{ps[1]}" if pool_key == "FCT" else f"{min(int(ps[0]), int(ps[1]))}-{max(int(ps[0]), int(ps[1]))}"
+                                            pairs_raw.append((k_p, round(ov, 2)))
+                                    except Exception:
+                                        pass
+                            pairs_raw.sort(key=lambda x: x[1])
+                            return {k: v for k, v in pairs_raw[:lim]}
+
+                        cp_payload = {
+                            "win": win_s,
+                            "pla": pla_s,
+                            "qin_pairs": _top_pairs("QIN", 30),
+                            "qpl_pairs": _top_pairs("QPL", 30),
+                            "fct_pairs": _top_pairs("FCT", 15),
+                        }
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO hkjc_live_odds_checkpoints (
+                                race_id, bucket_label, mins_to_post, snapshot_json, created_at
+                            ) VALUES (?, ?, ?, ?, ?)
+                            """,
+                            (race_id, bucket_lbl, mins_post, json.dumps(cp_payload), utc_now_iso()),
+                        )
 
     def _get_odds_velocity_map(self, race_id: str, current_odds: Dict[int, float]) -> Dict[int, float]:
         """
@@ -3101,6 +3251,18 @@ class HkjcQuantEngine:
             hot_hand_i = max(-1.0, min(1.0, 0.60 * j_hot_i + 0.40 * t_hot_i))
             imp_pp_val = compute_import_pp_flag(str(r.get("import_type") or ""), int(bp["starts_known"]))
             dsl_val = int(r["days_since_last"]) if r.get("days_since_last") is not None else 28
+            m_date_inf = str(self.meeting_info.get("date") or "")
+            v4_ext = self.bayes_tracker.predict_v4_extras(
+                horse_code=str(r.get("horse_code") or ""),
+                trainer=str(r.get("trainer") or ""),
+                jockey=str(r.get("jockey") or ""),
+                venue_code=venue_code,
+                surface=surface_str,
+                distance_m=distance_m,
+                race_class=str(race.get("race_class") or ""),
+                draw=int(r.get("draw") or 6),
+                race_date=m_date_inf,
+            )
 
             v3_tokens[idx], X_v3[idx] = assemble_v3_runner_vectors(
                 bayes_prior=bp,
@@ -3129,9 +3291,15 @@ class HkjcQuantEngine:
                 intraday_hot_hand=hot_hand_i,
                 import_pp_flag=imp_pp_val,
                 is_low_sample_newcomer=(len(rec_pos_l) < 2),
+                v4_extras=v4_ext,
             )
 
-        set_attn_arr, early_cong_arr = self._v3_attn.forward(v3_tokens)
+        finalize_v4_race_matrix(X_v3)
+        if abs(float(self._v3_stage2.get("gamma_attn", 0.0))) > 1e-6:
+            set_attn_arr, early_cong_arr = self._v3_attn.forward(v3_tokens)
+        else:
+            set_attn_arr = np.zeros(n, dtype=np.float64)
+            early_cong_arr = np.zeros(n, dtype=np.float64)
         X_v3[:, 24] = set_attn_arr
         X_v3[:, 25] = early_cong_arr
         race["_X_v3"] = X_v3
@@ -3380,29 +3548,27 @@ class HkjcQuantEngine:
                 flb_adj = 0.04
             else:
                 flb_adj = 0.0
-            eff_gamma_mkt = min(0.999, max(0.95, float(self._v3_stage2.get("gamma_mkt", 0.996))))
-            inv_temp = min(1.02, max(0.90, float(self._v3_stage2.get("inv_temp", 1.0))))
-            base_gf = float(self._v3_stage2.get("gamma_fund", 0.04))
-            base_gr = float(self._v3_stage2.get("gamma_res", 0.10))
-            base_ga = float(self._v3_stage2.get("gamma_attn", 0.04))
+            eff_gamma_mkt = min(1.12, max(0.85, float(self._v3_stage2.get("gamma_mkt", 1.04))))
+            inv_temp = min(1.04, max(0.90, float(self._v3_stage2.get("inv_temp", 1.0))))
+            base_gf = float(self._v3_stage2.get("gamma_fund", -0.06))
+            base_gr = float(self._v3_stage2.get("gamma_res", 0.0))
+            base_ga = float(self._v3_stage2.get("gamma_attn", 0.0))
             base_gbdt_anchor = float(DEFAULT_MODEL_STATE["v3_gbdt_weight"])
-            base_attn_anchor = float(DEFAULT_MODEL_STATE["v3_attn_weight"])
-            gbdt_meta_w = max(0.02, min(0.32, base_gf + (float(model_state.get("v3_gbdt_weight", base_gbdt_anchor)) - base_gbdt_anchor) * 0.30))
-            attn_meta_w = max(0.02, min(0.20, base_ga + (float(model_state.get("v3_attn_weight", base_attn_anchor)) - base_attn_anchor) * 0.30))
+            gbdt_meta_w = max(-0.18, min(0.25, base_gf + (float(model_state.get("v3_gbdt_weight", base_gbdt_anchor)) - base_gbdt_anchor) * 0.25))
+            attn_meta_w = 0.0 if abs(base_ga) < 1e-6 else max(0.0, min(0.20, base_ga))
             gbdt_term = float(gbdt_res_centered[idx]) * gbdt_meta_w if len(gbdt_res_centered) > idx else 0.0
             res_term = (float(res_gbdt_centered[idx]) * base_gr if len(res_gbdt_centered) > idx else 0.0) + (float(delta_gbdt_centered[idx]) if len(delta_gbdt_centered) > idx else 0.0)
             attn_term = float(set_attn_arr[idx]) * attn_meta_w if len(set_attn_arr) > idx else 0.0
             micro_term = float(micro_res_centered[idx]) if len(micro_res_centered) > idx else 0.0
             stage2_raw_rows.append((eff_pub_log, fundamental_composite, gbdt_term + res_term, attn_term, micro_term, flb_adj))
 
-        # Deterministic orthogonal residualization removes GBDT/Attention overlap cleanly
+        # Deterministic orthogonal residualization removes GBDT overlap cleanly
         comp_raw_arr = np.array([row[1] for row in stage2_raw_rows], dtype=np.float64)
         comp_c = comp_raw_arr - float(np.mean(comp_raw_arr)) if len(comp_raw_arr) else comp_raw_arr
         g_col = np.asarray(gbdt_res_centered[:n], dtype=np.float64) if len(gbdt_res_centered) >= n else np.zeros(n, dtype=np.float64)
-        a_col = np.asarray(set_attn_arr[:n], dtype=np.float64) if len(set_attn_arr) >= n else np.zeros(n, dtype=np.float64)
-        comp_ortho = np.clip(comp_c - 0.75 * g_col - 0.08 * a_col, -1.25, 1.25)
+        comp_ortho = np.clip(comp_c - 0.75 * g_col, -1.25, 1.25)
 
-        gamma_comp = min(0.60, max(0.18, float(self._v3_stage2.get("gamma_comp", 0.36))))
+        gamma_comp = min(0.45, max(0.0, float(self._v3_stage2.get("gamma_comp", 0.14))))
         b2_logits: List[float] = [
             (eff_gamma_mkt * p_eff_log + gamma_comp * float(comp_ortho[idx]) + g_t + a_t + m_t + flb_t) * inv_temp
             for idx, (p_eff_log, _, g_t, a_t, m_t, flb_t) in enumerate(stage2_raw_rows)
@@ -3418,24 +3584,8 @@ class HkjcQuantEngine:
         sum_b2 = sum(b2_exps)
         raw_b2_probs = [e / sum_b2 for e in b2_exps]
 
-        # Dynamic Bayesian State-Space Epistemic Shrinkage on longshots (> 12x) with symmetric tail protection
-        shrunk_b2 = []
-        for idx, p_raw in enumerate(raw_b2_probs):
-            m_w_odds = runners[idx]["market_win_odds"]
-            cpr = runners[idx].get("cross_pool_ratio", 1.0)
-            s_scores = runners[idx].get("submodel_scores") or {}
-            has_pos_edge = (s_scores.get("fundamental", 0.0) + s_scores.get("microstructure", 0.0)) > 0.05
-            if m_w_odds > 12.0:
-                comb_sigma = 0.60 * runners[idx]["sigma_hetero"] + 0.40 * runners[idx]["bayes_sigma"]
-                eff_alpha = min(0.68, max(0.38, shrinkage_alpha * comb_sigma * 1.48))
-                p_blended = (1.0 - eff_alpha) * p_raw + eff_alpha * pub_probs[idx]
-                if m_w_odds >= 15.0 and (cpr >= 0.80 or has_pos_edge):
-                    p_blended = max(p_blended, pub_probs[idx] * 0.94)
-                shrunk_b2.append(p_blended)
-            else:
-                shrunk_b2.append(p_raw)
-        norm_b2 = sum(shrunk_b2)
-        b2_probs = [p / norm_b2 for p in shrunk_b2]
+        # V4.1: Legacy >12x longshot shrinkage removed (proven +0.00143 worse LL across all 4 OOS folds)
+        b2_probs = raw_b2_probs
 
         # 4. V3.3 Dual-Factor (Z_pace + Non-Linear Z_rail) Correlated + Antithetic 20,000-Trial Monte Carlo Simulation
         n = len(runners)
@@ -3652,6 +3802,7 @@ class HkjcQuantEngine:
             r["public_prob"] = round(p_pub, 4)
             r["benter1_prob"] = round(p_b1, 4)
             r["benter2_prob"] = round(p_b2, 4)
+            r["raw_mc_place_prob"] = round(raw_mc_place, 4)
             r["benter2_place_prob"] = round(p_top_place, 4)
             r["prob_edge_vs_b1_pct"] = round((p_b2 - p_b1) * 100.0, 2)
             r["predicted_closing_odds"] = pred_close_win
@@ -4040,6 +4191,96 @@ class HkjcQuantEngine:
         pair_cands.sort(key=lambda x: (x["score"], 1 if x["pool_type"] == "QUINELLA" else 0), reverse=True)
         return pair_cands
 
+    def _build_s4_unshrunk_pair_candidates(
+        self,
+        race: Dict[str, Any],
+        ranked_runners: List[Dict[str, Any]],
+        existing_keys: set,
+    ) -> List[Dict[str, Any]]:
+        """
+        S4_SMARTGAP_QIN_MIDPLA: Evaluates Top-5 unshrunk QIN / QPL directly against
+        REAL live HKJC pool odds (light steam discount only, NO market-prob shrink!).
+        """
+        runners = race.get("runners") or []
+        runner_by_no = {int(r["horse_no"]): r for r in runners}
+        place_pays_three = len(runners) >= 7
+        top5_runners = [r for r in ranked_runners[:5] if len(r.get("recent_positions") or []) >= 2]
+        qin_odds_map = race.get("_qin_odds_map") or {}
+        qpl_odds_map = race.get("_qpl_odds_map") or {}
+        qin_prob_map = dict(race.get("_qin_prob_map") or {})
+        qpl_prob_map = dict(race.get("_qpl_prob_map") or {})
+
+        mins_rem = race.get("minutes_to_post")
+        ex_time_mult = 1.0 if (mins_rem is None or mins_rem <= 0) else min(1.4, max(0.35, float(mins_rem) / 10.0))
+        is_settled = race.get("status") == "SETTLED"
+
+        def _disc_light(ra: Dict[str, Any], rb: Dict[str, Any], raw_o: Optional[float], mult: float) -> Optional[float]:
+            if not raw_o or raw_o <= 1.0:
+                return None
+            if is_settled:
+                return float(raw_o)
+            press = sum(
+                max(0.0, float(cr.get("odds_velocity") or 0.0) * 0.10 + max(0.0, float(cr.get("cross_pool_ratio") or 1.0) - 1.15) * 0.05)
+                for cr in (ra, rb)
+            )
+            damp = min(0.12, (press / 2.0) * mult * ex_time_mult)
+            return round(max(1.05, 1.0 + (float(raw_o) - 1.0) * (1.0 - damp)), 2)
+
+        pair_cands: List[Dict[str, Any]] = []
+        for i_a in range(len(top5_runners)):
+            for i_b in range(i_a + 1, len(top5_runners)):
+                h1, h2 = int(top5_runners[i_a]["horse_no"]), int(top5_runners[i_b]["horse_no"])
+                h_lo, h_hi = min(h1, h2), max(h1, h2)
+                pair_key = f"{h_lo}-{h_hi}"
+                r1, r2 = runner_by_no[h_lo], runner_by_no[h_hi]
+
+                if ("QUINELLA", pair_key) not in existing_keys:
+                    raw_qin = qin_odds_map.get(pair_key)
+                    p_qin = float(qin_prob_map.get(pair_key) or 0.0)
+                    real_qin = _disc_light(r1, r2, raw_qin, 1.0)
+                    if real_qin and 1.4 <= real_qin <= 60.0 and p_qin >= 0.045:
+                        qin_ev = round((p_qin * real_qin - 1.0) * 100.0, 1)
+                        if qin_ev >= 4.0:
+                            score_q = (qin_ev / 100.0) * math.sqrt(max(0.01, p_qin)) / (1.0 + qin_ev / 100.0)
+                            pair_cands.append({
+                                "pool_type": "QUINELLA",
+                                "pool_label": "連贏 (QIN)",
+                                "selection_key": pair_key,
+                                "selection_label": f"#{h_lo} {r1['horse_name_ch']} × #{h_hi} {r2['horse_name_ch']}",
+                                "benter2_prob": round(p_qin, 4),
+                                "harville1_prob": round(p_qin * 0.90, 4),
+                                "market_odds": real_qin,
+                                "ev_pct": qin_ev,
+                                "rec_stake_hkd": 0.0,
+                                "score": score_q,
+                                "rationale": f"S4 SmartGap 實時連贏 {real_qin}x · EV +{qin_ev}% (命中率 {(p_qin*100):.1f}%)",
+                            })
+
+                if place_pays_three and ("PLACE_QUINELLA", pair_key) not in existing_keys:
+                    raw_qpl = qpl_odds_map.get(pair_key)
+                    p_qpl = float(qpl_prob_map.get(pair_key) or 0.0)
+                    real_qpl = _disc_light(r1, r2, raw_qpl, 0.85)
+                    if real_qpl and 1.2 <= real_qpl <= 35.0 and p_qpl >= 0.15:
+                        qpl_ev = round((p_qpl * real_qpl - 1.0) * 100.0, 1)
+                        if qpl_ev >= 4.0:
+                            score_qp = (qpl_ev / 100.0) * math.sqrt(max(0.01, p_qpl)) / (1.0 + qpl_ev / 100.0)
+                            pair_cands.append({
+                                "pool_type": "PLACE_QUINELLA",
+                                "pool_label": "位置Q (QPL)",
+                                "selection_key": pair_key,
+                                "selection_label": f"#{h_lo} {r1['horse_name_ch']} × #{h_hi} {r2['horse_name_ch']}",
+                                "benter2_prob": round(p_qpl, 4),
+                                "harville1_prob": round(p_qpl * 0.92, 4),
+                                "market_odds": real_qpl,
+                                "ev_pct": qpl_ev,
+                                "rec_stake_hkd": 0.0,
+                                "score": score_qp,
+                                "rationale": f"S4 SmartGap 實時位置Q {real_qpl}x · EV +{qpl_ev}% (命中率 {(p_qpl*100):.1f}%)",
+                            })
+
+        pair_cands.sort(key=lambda x: (x["score"], 1 if x["pool_type"] == "QUINELLA" else 0), reverse=True)
+        return pair_cands
+
     def _select_and_size_portfolio_bets(
         self,
         race: Dict[str, Any],
@@ -4061,32 +4302,47 @@ class HkjcQuantEngine:
         floor_trigger = shadow_spec.get("floor_trigger") if shadow_spec else None
         require_single_kelly_floor = shadow_spec is None
         min_ev = float(cfg.get("min_ev_win_pct", 5.0))
+        smartgap_d2_mode = bool(shadow_spec and shadow_spec.get("smartgap_d2_mode"))
         ranked_runners = sorted(race.get("runners") or [], key=lambda x: x["benter2_prob"], reverse=True)
         cand_specs: List[Dict[str, Any]] = []
         win_bet_horse_no: Optional[int] = None
 
         top1_runner = ranked_runners[0] if ranked_runners else None
-        win_candidates = sorted(
-            [
-                r
-                for idx_r, r in enumerate(ranked_runners[:3])
-                if r["win_ev_pct"] >= min_ev
-                and (not require_single_kelly_floor or r["rec_win_stake_hkd"] >= min_bet_unit)
-                and 1.4 <= r["market_win_odds"] <= 18.0
-                and r["benter2_prob"] >= 0.15
-                and ("WIN", str(r["horse_no"])) not in existing_keys
-                # Never fade a heavy (< 2.2x) Rank-1 anchor on WIN unless challenger beats Rank-1 or Rank-1 has clear negative edge
-                and not (top1_runner and idx_r > 0 and top1_runner["market_win_odds"] < 2.2 and top1_runner["win_ev_pct"] > -8.0)
-                and (
-                    idx_r == 0
-                    or not top1_runner
-                    or top1_runner["win_ev_pct"] < 0.0
-                    or (top1_runner["benter2_prob"] - r["benter2_prob"]) <= 0.06
-                )
-            ],
-            key=lambda x: (x["benter2_prob"] * 0.75 + min(0.35, x["win_ev_pct"] / 100.0) * 0.25),
-            reverse=True,
-        )
+        if smartgap_d2_mode:
+            win_candidates = sorted(
+                [
+                    r
+                    for r in ranked_runners[:5]
+                    if r["win_ev_pct"] >= 2.0
+                    and 2.5 <= r["market_win_odds"] <= 16.0
+                    and r["benter2_prob"] >= 0.10
+                    and ("WIN", str(r["horse_no"])) not in existing_keys
+                ],
+                key=lambda x: (x["benter2_prob"] * 0.75 + min(0.35, x["win_ev_pct"] / 100.0) * 0.25),
+                reverse=True,
+            )
+        else:
+            win_candidates = sorted(
+                [
+                    r
+                    for idx_r, r in enumerate(ranked_runners[:3])
+                    if r["win_ev_pct"] >= min_ev
+                    and (not require_single_kelly_floor or r["rec_win_stake_hkd"] >= min_bet_unit)
+                    and 1.4 <= r["market_win_odds"] <= 18.0
+                    and r["benter2_prob"] >= 0.15
+                    and ("WIN", str(r["horse_no"])) not in existing_keys
+                    # Never fade a heavy (< 2.2x) Rank-1 anchor on WIN unless challenger beats Rank-1 or Rank-1 has clear negative edge
+                    and not (top1_runner and idx_r > 0 and top1_runner["market_win_odds"] < 2.2 and top1_runner["win_ev_pct"] > -8.0)
+                    and (
+                        idx_r == 0
+                        or not top1_runner
+                        or top1_runner["win_ev_pct"] < 0.0
+                        or (top1_runner["benter2_prob"] - r["benter2_prob"]) <= 0.06
+                    )
+                ],
+                key=lambda x: (x["benter2_prob"] * 0.75 + min(0.35, x["win_ev_pct"] / 100.0) * 0.25),
+                reverse=True,
+            )
         for r in win_candidates[:1]:
             win_bet_horse_no = int(r["horse_no"])
             cand_specs.append(
@@ -4106,46 +4362,83 @@ class HkjcQuantEngine:
                     "pool_mult": 1.0,
                     "single_kelly_hkd": float(r["rec_win_stake_hkd"]),
                     "kelly_fraction_used": kelly_frac,
-                    "rationale": " ＋ ".join(r.get("key_signals") or ["Benter 3.3 主力正期望值"]),
+                    "rationale": " ＋ ".join(r.get("key_signals") or ["V4.1 SmartGap 正期望值"]),
                 }
             )
 
-        place_candidates = sorted(
-            [
-                r
-                for r in ranked_runners[:4]
-                if int(r["horse_no"]) != win_bet_horse_no
-                and ("PLACE", str(r["horse_no"])) not in existing_keys
-                and len(r.get("recent_positions") or []) >= 2
-                and r["place_ev_pct"] >= min_ev
-                and (not require_single_kelly_floor or r["rec_place_stake_hkd"] >= min_bet_unit)
-                and r["benter2_place_prob"] >= 0.34
-                and 1.2 <= r["market_place_odds"] <= 6.5
-            ],
-            key=lambda x: (x["benter2_place_prob"] * 0.70 + (x["place_ev_pct"] / 100.0) * 0.30),
-            reverse=True,
-        )
-        for r in place_candidates[:1]:
-            cand_specs.append(
-                {
+        if smartgap_d2_mode:
+            s4_pla_cands: List[Tuple[float, Dict[str, Any], float, float]] = []
+            for r in ranked_runners[:6]:
+                if int(r["horse_no"]) == win_bet_horse_no or ("PLACE", str(r["horse_no"])) in existing_keys:
+                    continue
+                if len(r.get("recent_positions") or []) < 2:
+                    continue
+                s4_p_pla = float(r.get("raw_mc_place_prob") or r["benter2_place_prob"])
+                pred_c_pla = float(r.get("predicted_closing_place_odds") or r["market_place_odds"])
+                s4_pla_ev = round((s4_p_pla * pred_c_pla - 1.0) * 100.0, 1)
+                m_po = float(r["market_place_odds"])
+                is_mid = s4_pla_ev >= 2.0 and s4_p_pla >= 0.24 and 1.4 <= m_po <= 5.5
+                is_short_fav = s4_pla_ev >= 0.0 and s4_p_pla >= 0.72 and 1.05 <= m_po <= 1.45
+                if is_mid or is_short_fav:
+                    s4_pla_cands.append((s4_p_pla * 0.70 + (s4_pla_ev / 100.0) * 0.30, r, s4_p_pla, s4_pla_ev))
+            s4_pla_cands.sort(key=lambda x: x[0], reverse=True)
+            for _, r, s4_p_pla, s4_pla_ev in s4_pla_cands[:1]:
+                pred_c_pla = float(r.get("predicted_closing_place_odds") or r["market_place_odds"])
+                cand_specs.append({
                     "pool_type": "PLACE",
                     "pool_label": "位置",
                     "selection_key": str(r["horse_no"]),
                     "selection_label": f"#{r['horse_no']} {r['horse_name_ch']}",
                     "selection_label_full": f"#{r['horse_no']} {r['horse_name_ch']} (位置)",
-                    "odds": float(r.get("predicted_closing_place_odds") or r["market_place_odds"]),
+                    "odds": pred_c_pla,
                     "market_odds": float(r["market_place_odds"]),
-                    "predicted_closing_odds": float(r.get("predicted_closing_place_odds") or r["market_place_odds"]),
+                    "predicted_closing_odds": pred_c_pla,
                     "benter1_prob": min(0.85, float(r["benter1_prob"]) * 2.65),
-                    "benter2_prob": float(r["benter2_place_prob"]),
-                    "ev_pct": float(r["place_ev_pct"]),
-                    "cap_hkd": max(30.0, min(1200.0, round(bankroll * 0.012, -1))),
+                    "benter2_prob": round(s4_p_pla, 4),
+                    "ev_pct": s4_pla_ev,
+                    "cap_hkd": max(30.0, min(1200.0, round(bankroll * 0.015, -1))),
                     "pool_mult": 0.45,
                     "single_kelly_hkd": float(r["rec_place_stake_hkd"]),
                     "kelly_fraction_used": kelly_frac * 0.45,
-                    "rationale": " ＋ ".join(r.get("key_signals") or ["高穩定度位置入位優勢"]),
-                }
+                    "rationale": f"S4 低抽水甜區位置 ({'大熱溢價' if s4_p_pla >= 0.72 else '中價甜區'}, EV {s4_pla_ev:+.1f}%)",
+                })
+        else:
+            place_candidates = sorted(
+                [
+                    r
+                    for r in ranked_runners[:4]
+                    if int(r["horse_no"]) != win_bet_horse_no
+                    and ("PLACE", str(r["horse_no"])) not in existing_keys
+                    and len(r.get("recent_positions") or []) >= 2
+                    and r["place_ev_pct"] >= min_ev
+                    and (not require_single_kelly_floor or r["rec_place_stake_hkd"] >= min_bet_unit)
+                    and r["benter2_place_prob"] >= 0.34
+                    and 1.2 <= r["market_place_odds"] <= 6.5
+                ],
+                key=lambda x: (x["benter2_place_prob"] * 0.70 + (x["place_ev_pct"] / 100.0) * 0.30),
+                reverse=True,
             )
+            for r in place_candidates[:1]:
+                cand_specs.append(
+                    {
+                        "pool_type": "PLACE",
+                        "pool_label": "位置",
+                        "selection_key": str(r["horse_no"]),
+                        "selection_label": f"#{r['horse_no']} {r['horse_name_ch']}",
+                        "selection_label_full": f"#{r['horse_no']} {r['horse_name_ch']} (位置)",
+                        "odds": float(r.get("predicted_closing_place_odds") or r["market_place_odds"]),
+                        "market_odds": float(r["market_place_odds"]),
+                        "predicted_closing_odds": float(r.get("predicted_closing_place_odds") or r["market_place_odds"]),
+                        "benter1_prob": min(0.85, float(r["benter1_prob"]) * 2.65),
+                        "benter2_prob": float(r["benter2_place_prob"]),
+                        "ev_pct": float(r["place_ev_pct"]),
+                        "cap_hkd": max(30.0, min(1200.0, round(bankroll * 0.012, -1))),
+                        "pool_mult": 0.45,
+                        "single_kelly_hkd": float(r["rec_place_stake_hkd"]),
+                        "kelly_fraction_used": kelly_frac * 0.45,
+                        "rationale": " ＋ ".join(r.get("key_signals") or ["高穩定度位置入位優勢"]),
+                    }
+                )
 
         ev_pair_mode = bool(shadow_spec and shadow_spec.get("ev_pair_mode"))
         sat_min_ev = float(shadow_spec.get("satellite_min_ev", 22.0)) if shadow_spec else 18.0
@@ -4154,44 +4447,50 @@ class HkjcQuantEngine:
         )
         if cfg.get("enable_exotic_bets", True) and has_any_exotic_inputs:
             ex_recs = race.get("exotic_recommendations") or []
-            if ev_pair_mode:
+            if smartgap_d2_mode:
+                pair_cands = self._build_s4_unshrunk_pair_candidates(race, ranked_runners, existing_keys)
+                high_ex_cands = []  # S4 pure 17.5% low-takeout core pools: NO FCT / NO TRI
+                ex_mult_map = {"QUINELLA": 0.55, "PLACE_QUINELLA": 0.55}
+            elif ev_pair_mode:
                 pair_cands = self._build_s3_ev_pair_candidates(race, ranked_runners, existing_keys)
+                # V4.1: FORECAST permanently disabled (0/14 -100% live ROI, negative OOS)
                 high_ex_cands = sorted(
                     [
                         ex
                         for ex in ex_recs
                         if (ex["pool_type"], ex["selection_key"]) not in existing_keys
                         and ex.get("has_live_pool_odds", False)
-                        and (
-                            (ex["pool_type"] == "FORECAST" and sat_min_ev <= ex["ev_pct"] <= 55.0 and ex["benter2_prob"] >= 0.065 and ex["market_odds"] <= 40.0)
-                            or (ex["pool_type"] == "TRIO" and sat_min_ev <= ex["ev_pct"] <= 45.0 and ex["benter2_prob"] >= 0.085 and ex["market_odds"] <= 40.0)
-                        )
+                        and ex["pool_type"] == "TRIO"
+                        and sat_min_ev <= ex["ev_pct"] <= 45.0
+                        and ex["benter2_prob"] >= 0.085
+                        and ex["market_odds"] <= 40.0
                     ],
-                    key=lambda x: (1 if x["pool_type"] == "TRIO" else 0, x["benter2_prob"]),
+                    key=lambda x: x["benter2_prob"],
                     reverse=True,
                 )
-                ex_mult_map = {"QUINELLA": 0.55, "PLACE_QUINELLA": 0.55, "FORECAST": 0.25, "TRIO": 0.18}
+                ex_mult_map = {"QUINELLA": 0.55, "PLACE_QUINELLA": 0.55, "TRIO": 0.18}
             else:
                 pair_cands = [
                     ex for ex in ex_recs
                     if ex["pool_type"] in ("QUINELLA", "PLACE_QUINELLA")
                     and (ex["pool_type"], ex["selection_key"]) not in existing_keys
                 ]
+                # V4.1: FORECAST permanently disabled (0/14 -100% live ROI, negative OOS)
                 high_ex_cands = sorted(
                     [
                         ex
                         for ex in ex_recs
                         if (ex["pool_type"], ex["selection_key"]) not in existing_keys
                         and ex.get("has_live_pool_odds", False)
-                        and (
-                            (ex["pool_type"] == "FORECAST" and 18.0 <= ex["ev_pct"] <= 48.0 and ex["benter2_prob"] >= 0.065 and ex["market_odds"] <= 40.0)
-                            or (ex["pool_type"] == "TRIO" and 20.0 <= ex["ev_pct"] <= 42.0 and ex["benter2_prob"] >= 0.085 and ex["market_odds"] <= 40.0)
-                        )
+                        and ex["pool_type"] == "TRIO"
+                        and 20.0 <= ex["ev_pct"] <= 42.0
+                        and ex["benter2_prob"] >= 0.085
+                        and ex["market_odds"] <= 40.0
                     ],
-                    key=lambda x: (1 if x["pool_type"] == "TRIO" else 0, x["benter2_prob"]),
+                    key=lambda x: x["benter2_prob"],
                     reverse=True,
                 )
-                ex_mult_map = {"QUINELLA": 0.55, "PLACE_QUINELLA": 0.55, "FORECAST": 0.35, "TRIO": 0.22}
+                ex_mult_map = {"QUINELLA": 0.55, "PLACE_QUINELLA": 0.55, "TRIO": 0.22}
 
             chosen_ex_list = (pair_cands[:1] + high_ex_cands[:1])[: max(0, 3 - len(cand_specs))]
             p_lbl_map = {"QUINELLA": "連贏", "PLACE_QUINELLA": "位置Q", "FORECAST": "二重彩", "TRIO": "單T"}
@@ -5477,7 +5776,7 @@ class HkjcQuantEngine:
 
         new_gen = int(model_state.get("generation", 0)) + 1
         new_races_learned = int(model_state.get("races_learned", 0)) + 1
-        new_version = f"3.7.{new_gen}"
+        new_version = f"4.1.{new_gen}"
 
         # Update Dynamic 4D Bayesian State-Space Tracker, Track×Dist×Class Par Sectionals & Archive Outcomes
         lr_cache = race.get("_lr_cache") or {}
@@ -5502,6 +5801,9 @@ class HkjcQuantEngine:
 
         par_fin_sec = float(par_info.get("finish_par") or 0.0)
         race_dist_m = int(race.get("distance_m") or 1200)
+        surf_key_u = "AWT" if "全天候" in str(race.get("surface") or "") else "TURF"
+        neutral_fin_pars = self.bayes_tracker.sectional_pars.get("_neutral_fin_pars") or {}
+        neutral_par_fin_sec = float(neutral_fin_pars.get(f"{race.get('venue_code', 'ST')}|{surf_key_u}|{race_dist_m}") or par_fin_sec or 0.0)
         w_fin_sec = _parse_time_to_seconds(str((outcome["full_order"][0] or {}).get("finish_time_sec") or ""))
         race_variant_sec = (w_fin_sec - par_fin_sec) if (par_fin_sec > 20.0 and w_fin_sec) else 0.0
         fo_fin_map = {int(fo["horse_no"]): _parse_time_to_seconds(str(fo.get("finish_time_sec") or "")) for fo in outcome["full_order"]}
@@ -5516,6 +5818,8 @@ class HkjcQuantEngine:
         upd_horses: List[str] = []
         upd_tjs: List[str] = []
         upd_sires: List[str] = []
+        upd_jockeys: List[str] = []
+        upd_trainers: List[str] = []
         m_dt = str(self.meeting_info.get("date") or "")
         for item in ordered_runners:
             ru_o = item["runner"]
@@ -5530,6 +5834,10 @@ class HkjcQuantEngine:
                 upd_tjs.append(f"{tr_o}|{jk_o}")
             if sr_o:
                 upd_sires.append(sr_o)
+            if jk_o:
+                upd_jockeys.append(jk_o)
+            if tr_o:
+                upd_trainers.append(tr_o)
             sec_r = sec_map.get(str(h_no_o)) or {}
             l4 = sec_r.get("last400")
             splits_o = sec_r.get("splits") or []
@@ -5546,9 +5854,12 @@ class HkjcQuantEngine:
                     break
             h_fin_sec = fo_fin_map.get(h_no_o)
             var_sf_val = None
+            abs_sf_val = None
+            eff_w_o = float(ru_o.get("weight_lbs") or 126) - float(ru_o.get("allowance_lbs") or 0)
             if race_med_fin_sec > 20.0 and h_fin_sec and h_fin_sec > 20.0:
-                eff_w_o = float(ru_o.get("weight_lbs") or 126) - float(ru_o.get("allowance_lbs") or 0)
                 var_sf_val = ((race_med_fin_sec - h_fin_sec) * (1200.0 / max(800, race_dist_m))) - 0.18 * race_variant_sec + (eff_w_o - 126.0) * 0.028
+            if neutral_par_fin_sec > 20.0 and h_fin_sec and h_fin_sec > 20.0:
+                abs_sf_val = ((neutral_par_fin_sec + race_variant_sec - h_fin_sec) * (1200.0 / max(800, race_dist_m))) + (eff_w_o - 126.0) * 0.028
             bayes_outcomes.append(
                 {
                     "horse_code": hc_o,
@@ -5564,6 +5875,7 @@ class HkjcQuantEngine:
                     "ground_loss_score": g_loss,
                     "censored_boost": _extract_nlp_steward_tags(inc_str)["boost"],
                     "variant_speed_fig": var_sf_val,
+                    "abs_speed_fig": abs_sf_val,
                     "rating": ru_o.get("rating", 60),
                 }
             )
@@ -5574,6 +5886,7 @@ class HkjcQuantEngine:
                 "distance_m": race.get("distance_m", 1200),
                 "surface": race.get("surface", "草地"),
                 "going": race.get("going", "好地"),
+                "race_class": race.get("race_class", ""),
                 "penetrometer": self.meeting_info.get("penetrometer_num"),
                 "hammer": self.meeting_info.get("hammer_num"),
             },
@@ -5595,9 +5908,10 @@ class HkjcQuantEngine:
                 base_lp = np.log(np.clip([float(r["benter2_prob"]) for r in runners], 1e-5, 0.99)) - self._v3_micro_head.predict_residual(X_cached) * inv_temp_u
                 self._v3_micro_head.update_race(X_cached, base_lp, ord_np, has_dead_heat=has_dh_race)
 
-        # Persist updated 5D Bayes posteriors, sire stats & micro head to SQLite (survives restarts!)
-        if m_dt > "2026-11-29":
-            self._persist_bayes_state_to_db(upd_horses, upd_tjs, upd_sires, m_dt)
+        # Persist updated 5D Bayes posteriors, V4.1 entity stats & micro head to SQLite (survives restarts!)
+        corpus_last_dt = str(self._v3_artifact.get("corpus_last_date") or "2026-11-29")
+        if m_dt > corpus_last_dt:
+            self._persist_bayes_state_to_db(upd_horses, upd_tjs, upd_sires, m_dt, updated_jockeys=upd_jockeys, updated_trainers=upd_trainers)
             try:
                 with self.db._connect() as conn:
                     conn.execute(
@@ -5615,7 +5929,7 @@ class HkjcQuantEngine:
                     )
         except Exception:
             pass
-        if m_dt > "2026-11-29" and not defer_retrain:
+        if m_dt > corpus_last_dt and not defer_retrain:
             self.maybe_rolling_retrain_v3()
 
         # Evolve Stage-2 V3 GBDT & SetAttention fusion weights using Plackett-Luce pairwise residuals (skipping dead-heat ties)
@@ -5654,10 +5968,10 @@ class HkjcQuantEngine:
         model_state["generation"] = new_gen
         model_state["races_learned"] = new_races_learned
         model_state["weights"] = new_weights
-        model_state["v3_gbdt_weight"] = round(min(0.24, max(0.03, g_upd)), 4)
-        model_state["v3_attn_weight"] = round(min(0.18, max(0.03, a_upd)), 4)
-        model_state["theta_2"] = round(min(0.88, max(0.75, 0.90 * (float(model_state["theta_2"]) + theta2_delta) + 0.10 * 0.81)), 3)
-        model_state["theta_3"] = round(min(0.78, max(0.66, 0.90 * (float(model_state["theta_3"]) + theta3_delta) + 0.10 * 0.71)), 3)
+        model_state["v3_gbdt_weight"] = round(min(0.15, max(-0.15, g_upd)), 4)
+        model_state["v3_attn_weight"] = 0.0
+        model_state["theta_2"] = round(min(0.92, max(0.75, 0.90 * (float(model_state["theta_2"]) + theta2_delta) + 0.10 * 0.875)), 3)
+        model_state["theta_3"] = round(min(0.86, max(0.66, 0.90 * (float(model_state["theta_3"]) + theta3_delta) + 0.10 * 0.803)), 3)
         model_state["day_draw_bias"] = new_draw_bias
         model_state[f"day_draw_bias_{surf_tag}"] = new_draw_bias
         model_state["day_pace_bias"] = new_pace_bias

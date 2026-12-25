@@ -15,6 +15,7 @@ import unittest
 import numpy as np
 
 from app.benter3_model import (
+    GBDT_MASKED_INDICES,
     NUM_V3_FEATURES,
     V3_FEATURE_NAMES,
     OnlineMicrostructureHead,
@@ -22,6 +23,7 @@ from app.benter3_model import (
     compute_import_pp_flag,
     compute_market_excess_residual,
     detect_gear_change,
+    finalize_v4_race_matrix,
     optimize_portfolio_kelly,
     run_heteroscedastic_monte_carlo,
     scale_early_split_diff,
@@ -37,8 +39,10 @@ from app.hkjc_engine import (
 
 class TestHkjcQuantV3(unittest.TestCase):
     def test_shared_feature_contract_and_debut_days(self):
-        self.assertEqual(NUM_V3_FEATURES, 41)
-        self.assertEqual(len(V3_FEATURE_NAMES), 41)
+        self.assertEqual(NUM_V3_FEATURES, 66)
+        self.assertEqual(len(V3_FEATURE_NAMES), 66)
+        self.assertIn(24, GBDT_MASKED_INDICES)
+        self.assertIn(25, GBDT_MASKED_INDICES)
         self.assertAlmostEqual(scale_early_split_diff(13.5, 13.0), 0.5 * 24.0 / 13.5, places=6)
         self.assertAlmostEqual(scale_early_split_diff(24.0, 23.5), 0.5, places=6)
 
@@ -65,41 +69,64 @@ class TestHkjcQuantV3(unittest.TestCase):
             is_low_sample_newcomer=True,
         )
         self.assertEqual(tok.shape, (10,))
-        self.assertEqual(vec.shape, (41,))
+        self.assertEqual(vec.shape, (66,))
         # Debut days_since_last == 0 must encode -1.0, never coerce 0 -> 28!
         self.assertAlmostEqual(float(vec[21]), -1.0, places=5)
         self.assertAlmostEqual(float(vec[37]), 0.15, places=5)
         self.assertAlmostEqual(float(vec[40]), -0.5, places=5)
+        mat = np.vstack([vec, vec.copy()])
+        mat[1, 54] = 0.25
+        mat[1, 60] = 0.90
+        mat[1, 62] = 0.40
+        finalize_v4_race_matrix(mat)
+        self.assertAlmostEqual(float(mat[0, 46]), (2.0 - 12.0) / 3.0, places=5)
+        self.assertGreater(float(mat[1, 51]), float(mat[0, 51]))
+        self.assertGreater(float(mat[1, 61]), float(mat[0, 61]))
+        self.assertGreater(float(mat[1, 63]), float(mat[0, 63]))
         self.assertAlmostEqual(compute_market_excess_residual(1, 12, 0.2), ((13 / 2 - 1) / 6.0) - (0.2 - 1 / 12) * 2.5, places=6)
 
     def test_post_1129_restart_persistence_with_dict_speed_figs(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = Database(os.path.join(tmp, "restart.db"))
             eng = HkjcQuantEngine(db)
-            eng.bayes_tracker.horses["K001"] = {"mu_base": 0.55, "sigma": 0.72, "starts": 4}
-            eng.bayes_tracker.horse_speed_figs["K001"] = [
+            eng.bayes_tracker.horses["Z999"] = {"mu_base": 0.55, "sigma": 0.72, "starts": 4}
+            eng.bayes_tracker.horse_speed_figs["Z999"] = [
                 {"v": 0.42, "s": "TURF", "b": "SPRINT"},
                 0.15,  # Mixed legacy float + dict format
             ]
+            eng.bayes_tracker.horse_prev_mkt_ema["Z999"] = 0.65
+            eng.bayes_tracker.horse_abs_sf["Z999"] = [0.33, -0.10]
+            eng.bayes_tracker.horse_run_dates["Z999"] = ["2026-12-26"]
+            eng.bayes_tracker.last_class_rank["Z999"] = 6.0
+            eng.bayes_tracker.jockey_stats["測試騎師"] = {"starts": 20.0, "wins": 5.0, "top3": 10.0, "exp_wins": 3.0, "exp_top3": 7.0}
+            eng.bayes_tracker.trainer_stats["測試練馬師"] = {"starts": 30.0, "wins": 4.0, "top3": 12.0, "exp_wins": 3.5, "exp_top3": 9.0}
             eng.bayes_tracker.tj_stats["蔡約翰|潘頓"] = {"starts": 5.0, "wins": 2.0, "top3": 4.0, "exp_wins": 1.1, "exp_top3": 2.6}
             eng.bayes_tracker.sire_stats["Deep Field"] = {"starts": 10.0, "top3": 4.0, "exp_top3": 2.8}
-            eng._persist_bayes_state_to_db(["K001"], ["蔡約翰|潘頓"], ["Deep Field"], "2026-12-02")
+            eng._persist_bayes_state_to_db(
+                ["Z999"], ["蔡約翰|潘頓"], ["Deep Field"], "2026-12-26",
+                updated_jockeys=["測試騎師"], updated_trainers=["測試練馬師"],
+            )
 
             eng._v3_micro_head.n_updates = 7
             with db._connect() as conn:
                 conn.execute(
                     "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
-                    ("hkjc_v3_micro_head", json.dumps(eng._v3_micro_head.export_dict()), "2026-12-02T12:00:00Z"),
+                    ("hkjc_v3_micro_head", json.dumps(eng._v3_micro_head.export_dict()), "2026-12-26T12:00:00Z"),
                 )
 
             eng2 = HkjcQuantEngine(db)
-            eng2._select_bayes_tracker_for_date("2026-12-02")
-            self.assertIn("K001", eng2.bayes_tracker.horses)
-            self.assertIsInstance(eng2.bayes_tracker.horse_speed_figs["K001"][0], dict)
+            eng2._select_bayes_tracker_for_date("2026-12-26")
+            self.assertIn("Z999", eng2.bayes_tracker.horses)
+            self.assertIsInstance(eng2.bayes_tracker.horse_speed_figs["Z999"][0], dict)
+            self.assertAlmostEqual(eng2.bayes_tracker.horse_prev_mkt_ema["Z999"], 0.65, places=4)
+            self.assertAlmostEqual(eng2.bayes_tracker.last_class_rank["Z999"], 6.0, places=4)
+            self.assertIn("測試騎師", eng2.bayes_tracker.jockey_stats)
+            self.assertIn("測試練馬師", eng2.bayes_tracker.trainer_stats)
             self.assertEqual(eng2._v3_micro_head.n_updates, 7)
-            # Zero-leakage pre-1129 check must ignore 2026-12-02 entries
+            # Zero-leakage pre-1129 check must ignore 2026-12-26 entries
             eng2._select_bayes_tracker_for_date("2026-11-29")
-            self.assertNotIn("K001", eng2.bayes_tracker.horses)
+            self.assertNotIn("Z999", eng2.bayes_tracker.horses)
+            self.assertNotIn("測試騎師", eng2.bayes_tracker.jockey_stats)
 
     def test_scratching_overround_invariance_across_all_pools(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -134,8 +161,12 @@ class TestHkjcQuantV3(unittest.TestCase):
                     ("hkjc_model_state", json.dumps({"version": "3.6.20", "generation": 20, "races_learned": 20}), "2026-11-29T00:00:00Z"),
                 )
             eng = HkjcQuantEngine(db)
-            self.assertEqual(eng.get_model_state()["version"], "3.7.20")
-            self.assertGreater(len(eng._v3_res_gbdt.trees), 0)
+            self.assertEqual(eng.get_model_state()["version"], "4.1.20")
+            self.assertAlmostEqual(float(eng.get_model_state()["v3_gbdt_weight"]), -0.06, places=4)
+            self.assertAlmostEqual(float(eng.get_model_state()["v3_attn_weight"]), 0.0, places=4)
+            self.assertEqual(int(eng.get_model_state()["offline_pretrained_races"]), 2847)
+            self.assertGreaterEqual(len(eng._v3_gbdt.trees), 100)
+            self.assertEqual(len(eng._v3_res_gbdt.trees), 0)
 
             # Separate theta_2 and theta_3 entropy
             mc_a = run_heteroscedastic_monte_carlo("MC_T", [1, 2, 3, 4, 5, 6, 7, 8], [0.35, 0.22, 0.15, 0.10, 0.07, 0.05, 0.04, 0.02], [1.0] * 8, place2_temp_damp=0.84, place3_temp_damp=0.84)
@@ -553,9 +584,113 @@ class TestHkjcQuantV3(unittest.TestCase):
             self.assertEqual(an["gate"]["target_races"], 50)
             self.assertEqual(an["gate"]["target_bets"], 25)
             self.assertEqual(an["gate"]["max_dd_pct"], 25.0)
-            self.assertEqual(len(an["shadow_tracks"]), 3)
+            self.assertEqual(len(an["shadow_tracks"]), 4)
+            self.assertTrue(any(t["strategy_id"] == "S4_SMARTGAP_QIN_MIDPLA" for t in an["shadow_tracks"]))
             self.assertTrue(all(t["settled_bets"] >= 1 for t in an["shadow_tracks"]))
             self.assertEqual(len(an["pool_breakdown"]), 6)
+
+    def test_v41_forecast_disabled_s4_unshrunk_and_checkpoints(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(os.path.join(tmp, "v41_feat.db"))
+            eng = HkjcQuantEngine(db)
+            eng.update_bankroll_hkd(2000.0)
+            eng.meeting_info = {"date": "2026-12-26", "venue_code": "ST", "is_local_hk": True}
+
+            # Verify live odds checkpoint archiver records T15/T5/T2P5 multi-pool pairs
+            for lbl, mins_off in (("T15", 14.0), ("T5", 5.0), ("T2P5", 2.0)):
+                post_iso = (datetime.now(timezone.utc) + timedelta(minutes=mins_off)).isoformat()
+                gql_races = [{"no": 1, "status": "DECLARED", "postTime": post_iso}]
+                pools = {
+                    1: {
+                        "WIN": {"oddsNodes": [{"combString": "1", "oddsValue": "3.5"}, {"combString": "2", "oddsValue": "5.0"}]},
+                        "PLA": {"oddsNodes": [{"combString": "1", "oddsValue": "1.6"}, {"combString": "2", "oddsValue": "2.1"}]},
+                        "QIN": {"oddsNodes": [{"combString": "1,2", "oddsValue": "11.5"}]},
+                        "QPL": {"oddsNodes": [{"combString": "1,2", "oddsValue": "3.8"}]},
+                        "FCT": {"oddsNodes": [{"combString": "1,2", "oddsValue": "19.0"}]},
+                    }
+                }
+                eng._record_live_odds_snapshots("2026-12-26", "ST", gql_races, pools)
+
+            with db._connect() as conn:
+                cp_rows = conn.execute("SELECT bucket_label, snapshot_json FROM hkjc_live_odds_checkpoints ORDER BY bucket_label").fetchall()
+            self.assertEqual({r["bucket_label"] for r in cp_rows}, {"T15", "T5", "T2P5"})
+            sample_cp = json.loads(cp_rows[0]["snapshot_json"])
+            self.assertIn("1-2", sample_cp["qin_pairs"])
+            self.assertIn("1-2", sample_cp["qpl_pairs"])
+            self.assertIn("1>2", sample_cp["fct_pairs"])
+
+            # Verify FORECAST disabled globally and S4 places unshrunk mid-price PLA / QIN without FCT/TRI
+            post_iso = (datetime.now(timezone.utc) + timedelta(minutes=2.0)).isoformat()
+            race = {
+                "race_id": "HKJC-2026-12-26-ST-R1",
+                "race_no": 1,
+                "race_name": "V4.1 測試讓賽",
+                "scheduled_time": "13:00",
+                "post_time_iso": post_iso,
+                "venue_code": "ST",
+                "surface": "草地 B 賽道",
+                "going": "好地",
+                "distance_m": 1400,
+                "race_class": "第四班",
+                "status": "BETTING_OPEN",
+                "hkjc_status": "DECLARED",
+                "has_live_odds": True,
+                "runners": [
+                    {
+                        "horse_no": i + 1, "horse_code": f"V{i}", "horse_name": f"VRunner {i + 1}", "horse_name_ch": f"聰明馬{i + 1}",
+                        "jockey": "潘頓" if i == 0 else f"騎師{i}", "trainer": "蔡約翰" if i == 0 else f"練馬師{i}",
+                        "draw": i + 1, "weight_lbs": 126, "allowance_lbs": 0, "rating": 55, "rating_delta": 0,
+                        "body_weight": 1100, "body_weight_delta": 0, "recent_positions": [2, 3, 4], "form_score": 0.4,
+                        "best_time_sec": 82.0, "best_time_str": "1.22.00", "days_since_last": 14, "gear_info": "",
+                        "style_code": "ON_PACE", "style_label": "守好位", "gate_speed": 74, "sigma_hetero": 0.9,
+                        "censored_boost": 0.0, "trial_edge": 0.0, "intent_score": 0.1, "intent_label": "常規",
+                        "market_win_odds": 5.0 + i * 2.0, "market_place_odds": 2.0 + i * 0.4,
+                        "win_odds_drop_pct": 0.0, "pla_odds_drop_pct": 0.0, "qin_marginal_prob": 0.1,
+                        "odds_velocity": 0.0, "import_type": "PP",
+                    }
+                    for i in range(8)
+                ],
+                "_qin_odds_map": {"1-2": 18.0},
+                "_qpl_odds_map": {"1-2": 3.5},
+            }
+            eng._evaluate_race_models(race, eng.get_model_state(), eng.get_config())
+            # Confirm legacy >12x shrinkage removed & raw_mc_place_prob recorded
+            self.assertIn("raw_mc_place_prob", race["runners"][0])
+            self.assertAlmostEqual(float(race["runners"][0]["set_attn_score"]), 0.0, places=5)
+            # Inject an attractive FORECAST recommendation -> must NEVER be bet on Primary or any Shadow track
+            race["exotic_recommendations"] = [
+                {"pool_type": "FORECAST", "pool_label": "二重彩 (FCT)", "selection_key": "1>2", "selection_label": "#1→#2",
+                 "benter2_prob": 0.12, "harville1_prob": 0.08, "market_odds": 12.0, "ev_pct": 32.0,
+                 "rec_stake_hkd": 20.0, "has_live_pool_odds": True, "rationale": "TEST FCT"}
+            ]
+            # Inject mid-price PLA & QIN edge for S4
+            race["runners"][0]["benter2_prob"] = 0.22
+            race["runners"][0]["win_ev_pct"] = 10.0
+            race["runners"][1]["raw_mc_place_prob"] = 0.44
+            race["runners"][1]["market_place_odds"] = 2.6
+            race["runners"][1]["predicted_closing_place_odds"] = 2.6
+            race["_qin_prob_map"]["1-2"] = 0.08
+            race["_qin_odds_map"]["1-2"] = 18.0
+            prim = eng._select_and_size_portfolio_bets(race, eng.get_config(), 2000.0)
+            self.assertFalse(any(b["pool_type"] == "FORECAST" for b in prim))
+            s4_spec = {"strategy_id": "S4_SMARTGAP_QIN_MIDPLA", "kelly_fraction": 0.25, "floor_trigger": 2.5, "ev_pair_mode": True, "smartgap_d2_mode": True}
+            s4_bets = eng._select_and_size_shadow_bets(race, eng.get_config(), s4_spec, 2000.0)
+            s4_pools = {b["pool_type"] for b in s4_bets}
+            self.assertIn("PLACE", s4_pools)
+            self.assertIn("QUINELLA", s4_pools)
+            self.assertNotIn("FORECAST", s4_pools)
+            self.assertNotIn("TRIO", s4_pools)
+
+            # Confirm negative SmartGap v3_gbdt_weight survives post-race evolution (never clamped to +0.03)
+            for idx, ru in enumerate(race["runners"]):
+                ru["_actual_final_pos"] = idx + 1
+            race["_official_divs_raw"] = {"WIN": [{"winComb": "1", "div": "50.0"}]}
+            eng.races = [race]
+            eng.settle_race_and_evolve(race["race_id"], defer_retrain=True)
+            ms_after = eng.get_model_state()
+            self.assertTrue(ms_after["version"].startswith("4.1."))
+            self.assertLess(float(ms_after["v3_gbdt_weight"]), 0.0)
+            self.assertAlmostEqual(float(ms_after["v3_attn_weight"]), 0.0, places=5)
 
     def test_telegram_pre_race_message_includes_top3_win_probs_and_ev(self):
         with tempfile.TemporaryDirectory() as tmp:

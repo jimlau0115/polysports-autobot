@@ -1410,7 +1410,7 @@
 
     const allTrackRows = [
       {
-        label: "主實盤 V3.7 (乾淨窗對照)",
+        label: "主實盤 V4.1 (乾淨窗對照)",
         desc: "0.25x Kelly · 熱門高勝率 · 現行鎖定標準",
         is_primary: true,
         status_label: "🔒 現行基準",
@@ -1453,7 +1453,7 @@
     const tableHtml = `
       <div tabindex="0" role="region" aria-labelledby="shadow-compare-caption" class="shadow-table-wrapper">
         <table class="shadow-compare-table">
-          <caption id="shadow-compare-caption" class="sr-only">主實盤 V3.7 與靜默三軌 Shadow 策略乾淨實盤窗口表現對照表</caption>
+          <caption id="shadow-compare-caption" class="sr-only">主實盤 V4.1 與靜默四軌 Shadow 策略乾淨實盤窗口表現對照表</caption>
           <thead>
             <tr>
               <th scope="col">策略軌道</th>
