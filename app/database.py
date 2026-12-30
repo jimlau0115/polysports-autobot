@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import sqlite3
 from datetime import datetime, timezone
@@ -9,7 +10,13 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from app.config import DB_PATH, DEFAULT_BOT_CONFIG, get_env_clob_credentials
-from app.polymarket_client import normalize_event_key
+
+
+def normalize_event_key(event_title: str, market_slug: str = "") -> str:
+    """Normalize event title/slug into a deterministic dedup key without external client imports."""
+    raw = (event_title or market_slug or "").strip().lower()
+    raw = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", " ", raw)
+    return re.sub(r"\s+", " ", raw).strip()
 
 
 def utc_now_iso() -> str:

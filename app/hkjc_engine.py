@@ -1,4 +1,8 @@
 import asyncio
+import copy
+import ctypes
+import gc
+import hashlib
 import json
 import logging
 import math
@@ -35,6 +39,16 @@ from app.benter3_model import (
 from app.database import Database, utc_now_iso
 
 logger = logging.getLogger("hkjc_quant")
+
+
+def _release_memory() -> None:
+    """Force Python GC and ask glibc to return freed arena pages to the OS."""
+    gc.collect()
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        libc.malloc_trim(0)
+    except Exception:
+        pass
 
 
 HKJC_GRAPHQL_URL = "https://info.cld.hkjc.com/graphql/base/"
@@ -804,6 +818,7 @@ class HkjcQuantEngine:
         self._retrain_lock = threading.Lock()
         self._locked_t5_race_ids: Set[str] = set()
         self._tg_retry_after_mono: Dict[str, float] = {}
+        self._race_eval_cache: Dict[str, Tuple[str, Dict[str, Any]]] = {}
 
         # Load Benter 3.7 pretrained Listwise GBDT, Market-Residual GBDT, Set Attention & Dynamic Bayesian State-Space priors
         self._v3_artifact: Dict[str, Any] = {}
@@ -1156,6 +1171,8 @@ class HkjcQuantEngine:
         except Exception as exc:
             logger.warning("Rolling V3 retrain aborted cleanly: %s", exc)
             return False
+        finally:
+            _release_memory()
 
     def _persist_bayes_state_to_db(
         self,
@@ -1598,7 +1615,7 @@ class HkjcQuantEngine:
             conn.execute(
                 "DELETE FROM hkjc_paper_bets WHERE status = 'OPEN' AND trigger_source = 'AUTO_KELLY'"
             )
-        self._recompute_all_races()
+        self._recompute_all_races(force=True)
         return current
 
     def update_bankroll_hkd(self, target_equity_hkd: float) -> Dict[str, Any]:
@@ -1864,10 +1881,12 @@ class HkjcQuantEngine:
 
             # 4. Assemble structured real races from GraphQL + cached RaceCard/LocalResults/Sectional/Trials
             self._select_bayes_tracker_for_date(str(meeting.get("date") or ""))
-            self._assemble_real_meeting(meeting, pools_by_race, divs_by_race)
+            recomputed = self._assemble_real_meeting(meeting, pools_by_race, divs_by_race)
             self.last_sync_at = utc_now_iso()
             self.last_sync_ms = int((time.perf_counter() - t0) * 1000)
             self._last_gql_sync_mono = time.monotonic()
+            if recomputed:
+                _release_memory()
 
     async def _fetch_and_cache_racecard(
         self, session: aiohttp.ClientSession, slash_date: str, venue: str, race_no: int, cache_key: str
@@ -2842,7 +2861,7 @@ class HkjcQuantEngine:
                         (r["race_id"],),
                     )
         self._recompute_all_races()
-        self.triple_trio = self._build_triple_trio_prediction()
+        return bool(getattr(self, "_last_recompute_changed", True))
 
     def _backfill_settled_race_from_lr_cache(
         self, race_obj: Dict[str, Any], settled_payload: Dict[str, Any], lr_cache: Dict[str, Any]
@@ -3100,19 +3119,213 @@ class HkjcQuantEngine:
                 }
         return out
 
-    def _recompute_all_races(self) -> None:
+    _EVAL_RUNNER_COPY_KEYS = (
+        "continuous_gate_speed",
+        "speed_figure_edge",
+        "bayes_mu",
+        "bayes_sigma",
+        "bayes_wet_pref",
+        "sire_alpha",
+        "tj_eb_synergy",
+        "last400_par_edge",
+        "ground_loss_edge",
+        "cross_pool_ratio",
+        "submodel_scores",
+        "mc_sigma",
+        "public_prob",
+        "benter1_prob",
+        "benter2_prob",
+        "raw_mc_place_prob",
+        "benter2_place_prob",
+        "prob_edge_vs_b1_pct",
+        "predicted_closing_odds",
+        "predicted_closing_place_odds",
+        "win_ev_pct",
+        "place_ev_pct",
+        "rec_win_stake_hkd",
+        "rec_place_stake_hkd",
+        "key_signals",
+    )
+
+    _EVAL_RACE_COPY_KEYS = (
+        "pace_analysis",
+        "exotic_recommendations",
+        "recommended_bets_preview",
+        "_tri_prob_map",
+        "_tri_pub_map",
+        "_qin_prob_map",
+        "_qpl_prob_map",
+    )
+
+    def _compute_race_eval_fingerprint(
+        self,
+        race: Dict[str, Any],
+        model_state: Dict[str, Any],
+        cfg: Dict[str, Any],
+        bankroll: float,
+    ) -> str:
+        """Compute deterministic hash of all inputs affecting _evaluate_race_models for a race."""
+        mins_rem = race.get("minutes_to_post")
+        if race.get("status") == "SETTLED":
+            time_bucket = "SETTLED"
+        elif mins_rem is None or float(mins_rem) <= 0.0:
+            time_bucket = "POST"
+        elif float(mins_rem) >= 14.0:
+            time_bucket = "FAR14"
+        else:
+            time_bucket = f"{round(float(mins_rem) / 10.0, 2):.2f}"
+
+        runners_sig = [
+            (
+                int(r.get("horse_no") or 0),
+                str(r.get("horse_code") or ""),
+                int(r.get("draw") or 0),
+                int(r.get("weight_lbs") or 0),
+                int(r.get("allowance_lbs") or 0),
+                int(r.get("rating") or 0),
+                int(r.get("body_weight") or 0),
+                str(r.get("gear_info") or ""),
+                str(r.get("style_code") or ""),
+                float(r.get("gate_speed") or 0.0),
+                float(r.get("sigma_hetero") or 0.0),
+                float(r.get("censored_boost") or 0.0),
+                float(r.get("trial_edge") or 0.0),
+                float(r.get("intent_score") or 0.0),
+                float(r.get("market_win_odds") or 0.0),
+                float(r.get("market_place_odds") or 0.0),
+                float(r.get("win_odds_drop_pct") or 0.0),
+                float(r.get("pla_odds_drop_pct") or 0.0),
+                float(r.get("qin_marginal_prob") or 0.0),
+                float(r.get("odds_velocity") or 0.0),
+                float(r.get("form_score") or 0.0),
+                r.get("best_time_sec"),
+                r.get("days_since_last"),
+                tuple(r.get("recent_positions") or ()),
+                str(r.get("jockey") or ""),
+                str(r.get("trainer") or ""),
+                str(r.get("sire") or ""),
+                r.get("_actual_final_pos"),
+            )
+            for r in (race.get("runners") or [])
+        ]
+        payload = {
+            "race_id": race.get("race_id"),
+            "status": race.get("status"),
+            "hkjc_status": race.get("hkjc_status"),
+            "has_live_odds": bool(race.get("has_live_odds")),
+            "going": race.get("going"),
+            "surface": race.get("surface"),
+            "distance_m": race.get("distance_m"),
+            "time_bucket": time_bucket,
+            "pen": self.meeting_info.get("penetrometer_num"),
+            "ham": self.meeting_info.get("hammer_num"),
+            "bankroll": round(float(bankroll), 2),
+            "runners": runners_sig,
+            "qin": sorted((race.get("_qin_odds_map") or {}).items()),
+            "qpl": sorted((race.get("_qpl_odds_map") or {}).items()),
+            "fct": sorted((race.get("_fct_odds_map") or {}).items()),
+            "tri": sorted((race.get("_tri_odds_map") or {}).items()),
+            "ms": {
+                "ver": model_state.get("version"),
+                "rl": model_state.get("races_learned"),
+                "w": model_state.get("weights"),
+                "v3w": model_state.get("v3_gbdt_weight"),
+                "t2": model_state.get("theta_2"),
+                "t3": model_state.get("theta_3"),
+                "dd": model_state.get("day_draw_bias"),
+                "ddt": model_state.get("day_draw_bias_turf"),
+                "dda": model_state.get("day_draw_bias_awt"),
+                "dp": model_state.get("day_pace_bias"),
+                "dpt": model_state.get("day_pace_bias_turf"),
+                "dpa": model_state.get("day_pace_bias_awt"),
+                "dtv": model_state.get("day_track_variant"),
+                "dtvt": model_state.get("day_track_variant_turf"),
+                "dtva": model_state.get("day_track_variant_awt"),
+                "ijf": model_state.get("intraday_jockey_form"),
+                "itf": model_state.get("intraday_trainer_form"),
+                "md": model_state.get("active_meeting_date"),
+                "rolled": int(getattr(self, "_v3_rolled_races_cnt", 0) or 0),
+                "micro": int(getattr(self._v3_micro_head, "n_updates", 0) or 0),
+            },
+            "cfg": {
+                k: cfg.get(k)
+                for k in (
+                    "initial_bankroll_hkd",
+                    "kelly_fraction",
+                    "min_ev_win_pct",
+                    "min_ev_exotic_pct",
+                    "max_race_exposure_pct",
+                    "single_bet_cap_hkd",
+                    "pool_dilution_sensitivity",
+                    "bayesian_shrinkage_alpha",
+                    "enable_exotic_bets",
+                    "late_betting_window_minutes",
+                )
+            },
+        }
+        raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def _recompute_all_races(self, force: bool = False) -> None:
+        if force:
+            self._race_eval_cache.clear()
         model_state = self.get_model_state()
         cfg = self.get_config()
+        bankroll = self._get_current_bankroll_hkd(cfg)
         first_open_assigned = False
+        any_recomputed = False
+
         for race in self.races:
-            self._evaluate_race_models(race, model_state, cfg)
-            if race["status"] != "SETTLED":
+            if race.get("status") != "SETTLED":
                 if not first_open_assigned:
                     race["status"] = "BETTING_OPEN"
                     first_open_assigned = True
                 else:
                     race["status"] = "UPCOMING"
-        self.triple_trio = self._build_triple_trio_prediction()
+
+        for race in self.races:
+            rid = str(race.get("race_id") or "")
+            runners = race.get("runners") or []
+            fp = self._compute_race_eval_fingerprint(race, model_state, cfg, bankroll) if (rid and runners) else ""
+            cached = self._race_eval_cache.get(rid) if fp else None
+            if cached and cached[0] == fp:
+                snap = cached[1]
+                for k in self._EVAL_RACE_COPY_KEYS:
+                    if k in snap:
+                        race[k] = copy.deepcopy(snap[k])
+                race["_mc_paths"] = snap.get("_mc_paths")
+                runner_snap_by_no = snap.get("runners_by_no") or {}
+                for r in runners:
+                    rs = runner_snap_by_no.get(int(r["horse_no"]))
+                    if rs:
+                        for rk in self._EVAL_RUNNER_COPY_KEYS:
+                            if rk in rs:
+                                r[rk] = copy.deepcopy(rs[rk])
+            else:
+                self._evaluate_race_models(race, model_state, cfg)
+                any_recomputed = True
+                if race.get("status") == "SETTLED":
+                    race["_mc_paths"] = None
+                if fp and runners:
+                    snap = {
+                        k: copy.deepcopy(race[k])
+                        for k in self._EVAL_RACE_COPY_KEYS
+                        if k in race
+                    }
+                    snap["_mc_paths"] = None if race.get("status") == "SETTLED" else race.get("_mc_paths")
+                    snap["runners_by_no"] = {
+                        int(r["horse_no"]): {
+                            rk: copy.deepcopy(r[rk])
+                            for rk in self._EVAL_RUNNER_COPY_KEYS
+                            if rk in r
+                        }
+                        for r in runners
+                    }
+                    self._race_eval_cache[rid] = (fp, snap)
+
+        self._last_recompute_changed = any_recomputed
+        if any_recomputed or self.triple_trio is None:
+            self.triple_trio = self._build_triple_trio_prediction()
 
     def _evaluate_race_models(
         self, race: Dict[str, Any], model_state: Dict[str, Any], cfg: Dict[str, Any]
@@ -5188,8 +5401,7 @@ class HkjcQuantEngine:
                         "DELETE FROM hkjc_paper_bets WHERE race_id = ? AND status = 'OPEN' AND trigger_source = 'AUTO_KELLY'",
                         (rem_r["race_id"],),
                     )
-        self._recompute_all_races()
-        self.triple_trio = self._build_triple_trio_prediction()
+        self._recompute_all_races(force=True)
 
         return {
             "settled_race": settlement_payload,
@@ -6137,8 +6349,7 @@ class HkjcQuantEngine:
         for r in self.races:
             r["status"] = "BETTING_OPEN"
             r["settlement"] = None
-        self._recompute_all_races()
-        self.triple_trio = self._build_triple_trio_prediction()
+        self._recompute_all_races(force=True)
         return self.get_state()
 
     def _has_final_locked_push(self, race_id: str) -> bool:
@@ -6662,15 +6873,40 @@ class HkjcQuantEngine:
             msg_type="TRIPLE_TRIO_STRATEGY",
         )
 
-    async def maybe_auto_progress(self) -> Optional[Dict[str, Any]]:
+    def recommended_loop_interval_sec(self) -> int:
+        """Adaptive scheduler sleep: 5s near live races, 30s within 3h, 120s when idle/far."""
+        if not self.races:
+            return 15
+        has_near_or_live = False
+        has_upcoming_3h = False
+        for r in self.races:
+            if r.get("status") == "SETTLED":
+                continue
+            mins = _compute_minutes_to_post(r.get("post_time_iso", ""))
+            if mins is None:
+                continue
+            if -45.0 <= float(mins) <= 15.0:
+                has_near_or_live = True
+                break
+            if 15.0 < float(mins) <= 180.0:
+                has_upcoming_3h = True
+        if has_near_or_live:
+            return 5
+        if has_upcoming_3h:
+            return 30
+        return 120
+
+    async def maybe_auto_progress(self) -> bool:
         """
         Periodically syncs live HKJC GraphQL data with adaptive frequency:
-        1. Syncs every 18s when any race is within [-35m, +12m] of post time, else every 60s.
-        2. When an upcoming race enters the 1–5 minute pre-post golden window (with live HKJC odds),
+        1. Syncs every 18s when any race is within [-45m, +15m] of post time,
+           every 60s when within 3h of post time, and every 600s (10m) when far/idle.
+        2. When an upcoming race enters the pre-post golden window (with live HKJC odds),
            forces an immediate live odds sync, locks the final +EV strategy bets, and pushes to Telegram!
         3. Around 5 minutes before Triple Trio (3T) Leg 1 starts, locks the final 3T ticket & pushes to Telegram!
         4. When an earlier race transitions to official results on HKJC, automatically settles it
            and upgrades the model weights/biases for subsequent races!
+        Returns True if any sync/recompute, lock, or settlement changed state.
         """
         cfg = self.get_config()
         late_win_mins = float(cfg.get("late_betting_window_minutes", 2.5))
@@ -6681,14 +6917,22 @@ class HkjcQuantEngine:
         near_active_race = any(
             r["status"] != "SETTLED"
             and r.get("minutes_to_post") is not None
-            and -35.0 <= float(r["minutes_to_post"]) <= 12.0
+            and -45.0 <= float(r["minutes_to_post"]) <= 15.0
             for r in self.races
         )
-        sync_interval = 18.0 if near_active_race else 60.0
+        upcoming_within_3h = any(
+            r["status"] != "SETTLED"
+            and r.get("minutes_to_post") is not None
+            and 15.0 < float(r["minutes_to_post"]) <= 180.0
+            for r in self.races
+        )
+        sync_interval = 18.0 if near_active_race else (60.0 if upcoming_within_3h else 600.0)
+        did_change = False
         if time.monotonic() - self._last_gql_sync_mono >= sync_interval or not self.races:
             await self.sync_live_hkjc_data(force_refresh_cards=False)
+            did_change = bool(getattr(self, "_last_recompute_changed", True))
 
-        # 1. Check if any race has just entered the 1–5 minute pre-post Golden Window
+        # 1. Check if any race has just entered the pre-post Golden Window
         now_mono = time.monotonic()
         for r in list(self.races):
             if not self._is_race_open_for_auto_bet(r, cfg):
@@ -6698,15 +6942,17 @@ class HkjcQuantEngine:
                 continue
             if now_mono < self._tg_retry_after_mono.get(rid, 0.0):
                 continue
-            # Force one immediate fresh HKJC GraphQL sync right inside the T-5m window if last sync was >= 3s ago
+            # Force one immediate fresh HKJC GraphQL sync right inside the T-2.5m window if last sync was >= 3s ago
             if time.monotonic() - self._last_gql_sync_mono >= 3.0:
                 await self.sync_live_hkjc_data(force_refresh_cards=False)
+                did_change = True
             target_race = next((x for x in self.races if x["race_id"] == rid), r)
             if not self._is_race_open_for_auto_bet(target_race, cfg):
                 continue
             if cfg.get("auto_paper_bet_enabled", True) and self.meeting_info.get("is_local_hk", True):
                 self._place_auto_bets_for_single_race(target_race, cfg)
                 self._place_shadow_bets_for_single_race(target_race, cfg)
+                did_change = True
             tg_cfg = self.get_telegram_config(mask_token=True)
             if tg_cfg.get("enabled", True) and tg_cfg.get("auto_push_pre_race", True):
                 msg_text = self.format_race_strategy_telegram_message(target_race)
@@ -6719,10 +6965,12 @@ class HkjcQuantEngine:
                 if push_res.get("status") in ("SENT", "QUEUED_PREVIEW"):
                     self._locked_t5_race_ids.add(rid)
                     self._tg_retry_after_mono.pop(rid, None)
+                    did_change = True
                 else:
                     self._tg_retry_after_mono[rid] = time.monotonic() + 15.0
             else:
                 self._locked_t5_race_ids.add(rid)
+                did_change = True
 
         # 2. Check if Triple Trio (3T) Leg 1 is within ~5 minutes of post time (0 <= mins <= 5.5m)
         if self.triple_trio and self.triple_trio.get("leg_races"):
@@ -6751,9 +6999,10 @@ class HkjcQuantEngine:
                             race_no=leg1_no,
                             msg_type="TRIPLE_TRIO_LOCK",
                         )
+                    did_change = True
 
         if not cfg.get("auto_live_settle_enabled", True):
-            return None
+            return did_change
 
         # 2. If the meeting is currently LIVE (at least one race is still OPEN/DEFINED on HKJC or at least one race
         # has already been settled in this meeting), automatically settle any race that has OFFICIAL DIVIDENDS & RESULTS!
@@ -6776,8 +7025,8 @@ class HkjcQuantEngine:
                     await self.auto_push_after_settlement(res)
                     if str(self.meeting_info.get("date") or "") > "2026-11-29":
                         await asyncio.to_thread(self.maybe_rolling_retrain_v3)
-                    return res
-        return None
+                    return True
+        return did_change
 
     # =====================================================================
     # TELEGRAM STRATEGY & POST-RACE EVOLUTION PUSH NOTIFIER
