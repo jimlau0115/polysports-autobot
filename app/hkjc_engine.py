@@ -8,6 +8,7 @@ import logging
 import math
 import os
 import re
+import socket
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -57,6 +58,7 @@ HKJC_RESULTS_URL = "https://racing.hkjc.com/racing/information/Chinese/Racing/Lo
 HKJC_SECTIONAL_URL = "https://racing.hkjc.com/racing/information/Chinese/Racing/DisplaySectionalTime.aspx"
 HKJC_BTRESULT_URL = "https://racing.hkjc.com/racing/information/Chinese/Horse/BTResult.aspx"
 HKJC_TRACKWORK_URL = "https://racing.hkjc.com/racing/information/Chinese/TrackWork/LocalTrackWork.aspx"
+TELEGRAM_RETRY_BASE_DELAY_SEC = 0.8
 
 # Exact whitelisted GraphQL queries extracted from bet.hkjc.com official bundle
 RACE_MEETINGS_QUERY = """fragment raceFragment on Race {
@@ -6455,6 +6457,31 @@ class HkjcQuantEngine:
             ).fetchone()
             return bool(row)
 
+    def _has_recent_post_race_error(self, race_id: str, max_age_hours: float = 6.0) -> Tuple[bool, int]:
+        with self.db._connect() as conn:
+            rows = conn.execute(
+                "SELECT created_at FROM hkjc_telegram_logs WHERE race_id = ? AND msg_type = 'POST_RACE_REPORT' AND status = 'ERROR'",
+                (race_id,),
+            ).fetchall()
+        if not rows:
+            return False, 0
+        now_dt = datetime.now(timezone.utc)
+        cutoff = timedelta(hours=max_age_hours)
+        recent_cnt = 0
+        for row in rows:
+            ts = row["created_at"]
+            if not ts:
+                continue
+            try:
+                dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                if (now_dt - dt) <= cutoff:
+                    recent_cnt += 1
+            except Exception:
+                continue
+        return recent_cnt > 0, recent_cnt
+
     def _has_triple_trio_push(self, pool_id: str) -> bool:
         with self.db._connect() as conn:
             row = conn.execute(
@@ -7393,6 +7420,8 @@ class HkjcQuantEngine:
                 has_upcoming_3h = True
         if has_near_or_live:
             return 5
+        if any(k.startswith("POST:") for k in self._tg_retry_after_mono):
+            return 15
         if has_upcoming_3h:
             return 30
         return 120
@@ -7488,18 +7517,23 @@ class HkjcQuantEngine:
                     and mins_leg1 is not None
                     and 0.0 <= mins_leg1 <= tt_win_mins
                     and not self._has_triple_trio_push(tt_pool_id)
+                    and now_mono >= self._tg_retry_after_mono.get(tt_pool_id, 0.0)
                 ):
                     await self.sync_live_hkjc_data(force_refresh_cards=False)
                     locked_tt = self._lock_triple_trio_prediction(tt_pool_id)
                     tg_cfg = self.get_telegram_config(mask_token=True)
                     if locked_tt and tg_cfg.get("enabled", True):
                         tt_msg = self.format_triple_trio_telegram_message(locked_tt)
-                        await self.send_telegram_message(
+                        push_res = await self.send_telegram_message(
                             text=tt_msg,
                             race_id=tt_pool_id,
                             race_no=leg1_no,
                             msg_type="TRIPLE_TRIO_LOCK",
                         )
+                        if push_res.get("status") in ("SENT", "QUEUED_PREVIEW"):
+                            self._tg_retry_after_mono.pop(tt_pool_id, None)
+                        else:
+                            self._tg_retry_after_mono[tt_pool_id] = time.monotonic() + 15.0
                     did_change = True
 
         # 3. Check if any Jackpot Double Trio (孖T) Leg 1 is within ~3 minutes of post time (0 <= mins <= 3.15m)
@@ -7540,6 +7574,46 @@ class HkjcQuantEngine:
                         self._tg_retry_after_mono.pop(dt_pool_id, None)
                     else:
                         self._tg_retry_after_mono[dt_pool_id] = time.monotonic() + 15.0
+                did_change = True
+
+        # 4. Retry any failed POST_RACE_REPORT pushes for settled races (e.g. transient network resets)
+        tg_cfg = self.get_telegram_config(mask_token=True)
+        if tg_cfg.get("enabled", True) and tg_cfg.get("auto_push_post_race", True):
+            for r in list(self.races):
+                if r.get("status") != "SETTLED" or not r.get("settlement"):
+                    continue
+                rid = r["race_id"]
+                retry_key = f"POST:{rid}"
+                if now_mono < self._tg_retry_after_mono.get(retry_key, 0.0):
+                    continue
+                if self._has_post_race_result_push(rid):
+                    self._tg_retry_after_mono.pop(retry_key, None)
+                    continue
+                has_recent_err, err_cnt = self._has_recent_post_race_error(rid, max_age_hours=6.0)
+                if not has_recent_err or err_cnt >= 8:
+                    self._tg_retry_after_mono.pop(retry_key, None)
+                    continue
+                with self.db._connect() as conn:
+                    r_bets = [
+                        dict(x)
+                        for x in conn.execute(
+                            "SELECT * FROM hkjc_paper_bets WHERE race_id = ? ORDER BY id ASC",
+                            (rid,),
+                        ).fetchall()
+                    ]
+                post_text = self.format_post_race_result_telegram_message(
+                    {"settled_race": r["settlement"], "settled_bets": r_bets}
+                )
+                post_res = await self.send_telegram_message(
+                    text=post_text,
+                    race_id=rid,
+                    race_no=int(r.get("race_no") or 0),
+                    msg_type="POST_RACE_REPORT",
+                )
+                if post_res.get("status") in ("SENT", "QUEUED_PREVIEW"):
+                    self._tg_retry_after_mono.pop(retry_key, None)
+                else:
+                    self._tg_retry_after_mono[retry_key] = time.monotonic() + 30.0
                 did_change = True
 
         if not cfg.get("auto_live_settle_enabled", True):
@@ -7841,6 +7915,10 @@ class HkjcQuantEngine:
                     race_no=settled_race_no,
                     msg_type="POST_RACE_REPORT",
                 )
+                if post_res.get("status") in ("SENT", "QUEUED_PREVIEW"):
+                    self._tg_retry_after_mono.pop(f"POST:{settled_race_id}", None)
+                else:
+                    self._tg_retry_after_mono[f"POST:{settled_race_id}"] = time.monotonic() + 20.0
 
         next_open = next((r for r in self.races if r["status"] != "SETTLED"), None)
         if not next_open:
@@ -7868,6 +7946,74 @@ class HkjcQuantEngine:
             return pre_res
         self._locked_t5_race_ids.add(next_rid)
         return post_res
+
+    async def _telegram_request_json(
+        self,
+        method: str,
+        url: str,
+        payload: Optional[Dict[str, Any]] = None,
+        timeout_sec: float = 10.0,
+        max_attempts: int = 3,
+    ) -> Tuple[int, Dict[str, Any]]:
+        """Execute a Telegram Bot API HTTP request over IPv4 with fresh connections and transient retries."""
+        method_up = method.upper()
+        for attempt in range(1, max_attempts + 1):
+            connector = aiohttp.TCPConnector(family=socket.AF_INET, force_close=True)
+            timeout = aiohttp.ClientTimeout(total=timeout_sec, connect=min(5.0, timeout_sec))
+            try:
+                async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
+                    req_cm = (
+                        session.post(url, json=payload)
+                        if method_up == "POST"
+                        else session.get(url)
+                    )
+                    async with req_cm as resp:
+                        try:
+                            resp_json = await resp.json(content_type=None)
+                            if not isinstance(resp_json, dict):
+                                resp_json = {"ok": False, "description": f"HTTP {resp.status}"}
+                        except Exception:
+                            resp_json = {"ok": False, "description": f"HTTP {resp.status}"}
+
+                        if resp.status == 429 and attempt < max_attempts:
+                            raw_ra = (resp_json.get("parameters") or {}).get("retry_after")
+                            try:
+                                wait_s = (
+                                    float(raw_ra)
+                                    if raw_ra is not None
+                                    else TELEGRAM_RETRY_BASE_DELAY_SEC * (2 ** (attempt - 1))
+                                )
+                            except (TypeError, ValueError):
+                                wait_s = TELEGRAM_RETRY_BASE_DELAY_SEC * (2 ** (attempt - 1))
+                            wait_s = max(0.5, min(5.0, wait_s))
+                            logger.warning(
+                                "Telegram API 429 rate-limit (attempt %d/%d), retrying in %.2fs",
+                                attempt, max_attempts, wait_s,
+                            )
+                            await asyncio.sleep(wait_s)
+                            continue
+
+                        if resp.status >= 500 and attempt < max_attempts:
+                            delay_s = TELEGRAM_RETRY_BASE_DELAY_SEC * (2 ** (attempt - 1))
+                            logger.warning(
+                                "Telegram API HTTP %d (attempt %d/%d), retrying in %.2fs",
+                                resp.status, attempt, max_attempts, delay_s,
+                            )
+                            await asyncio.sleep(delay_s)
+                            continue
+
+                        return resp.status, resp_json
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+                if attempt < max_attempts:
+                    delay_s = TELEGRAM_RETRY_BASE_DELAY_SEC * (2 ** (attempt - 1))
+                    logger.warning(
+                        "Telegram API transport error on attempt %d/%d (%s: %s), retrying in %.2fs",
+                        attempt, max_attempts, type(exc).__name__, exc, delay_s,
+                    )
+                    await asyncio.sleep(delay_s)
+                    continue
+                raise
+        raise RuntimeError("Telegram request exhausted attempts without result")
 
     async def send_telegram_message(
         self, text: str, race_id: str = "", race_no: int = 0, msg_type: str = "PRE_RACE_STRATEGY"
@@ -7899,55 +8045,61 @@ class HkjcQuantEngine:
         send_url = f"https://api.telegram.org/bot{token}/sendMessage"
         err_desc = ""
         try:
-            async with aiohttp.ClientSession() as session:
-                # If chat_id is missing, try auto-discovering from getUpdates first
-                if not chat_id:
-                    chat_id = await self._auto_discover_telegram_chat_id(session, token) or ""
+            # If chat_id is missing, try auto-discovering from getUpdates first
+            if not chat_id:
+                chat_id = await self._auto_discover_telegram_chat_id(None, token) or ""
 
-                if chat_id:
-                    async with session.post(
+            if chat_id:
+                status, resp_json = await self._telegram_request_json(
+                    "POST",
+                    send_url,
+                    payload={"chat_id": chat_id, "text": text, "disable_web_page_preview": True},
+                    timeout_sec=10.0,
+                    max_attempts=3,
+                )
+                if status == 200 and resp_json.get("ok"):
+                    return self._record_telegram_success(race_id, race_no, msg_type, text, now)
+                err_desc = str(resp_json.get("description") or f"HTTP {status}")
+
+            # If 'chat not found' or chat_id was empty, check getUpdates in case user just clicked /start
+            if not chat_id or "chat not found" in err_desc.lower():
+                discovered_id = await self._auto_discover_telegram_chat_id(None, token)
+                if discovered_id and discovered_id != chat_id:
+                    chat_id = discovered_id
+                    status2, resp2_json = await self._telegram_request_json(
+                        "POST",
                         send_url,
-                        json={"chat_id": chat_id, "text": text, "disable_web_page_preview": True},
-                        timeout=10,
-                    ) as resp:
-                        resp_json = await resp.json()
-                        if resp.status == 200 and resp_json.get("ok"):
-                            return self._record_telegram_success(race_id, race_no, msg_type, text, now)
-                        err_desc = str(resp_json.get("description") or f"HTTP {resp.status}")
-
-                # If 'chat not found' or chat_id was empty, check getUpdates in case user just clicked /start
-                if not chat_id or "chat not found" in err_desc.lower():
-                    discovered_id = await self._auto_discover_telegram_chat_id(session, token)
-                    if discovered_id and discovered_id != chat_id:
-                        chat_id = discovered_id
-                        async with session.post(
-                            send_url,
-                            json={"chat_id": chat_id, "text": text, "disable_web_page_preview": True},
-                            timeout=10,
-                        ) as resp2:
-                            resp2_json = await resp2.json()
-                            if resp2.status == 200 and resp2_json.get("ok"):
-                                return self._record_telegram_success(race_id, race_no, msg_type, text, now)
-                            err_desc = str(resp2_json.get("description") or f"HTTP {resp2.status}")
-
-                    # Fetch bot username via getMe to give exact activation instructions
-                    bot_username = "您的Bot"
-                    try:
-                        async with session.get(f"https://api.telegram.org/bot{token}/getMe", timeout=6) as r_me:
-                            me_json = await r_me.json()
-                            if me_json.get("ok") and me_json.get("result", {}).get("username"):
-                                bot_username = "@" + me_json["result"]["username"]
-                    except Exception:
-                        pass
-
-                    err_desc = (
-                        f"Bad Request: chat not found — 您的機器人 ({bot_username}) 尚未收到您的啟動指令！"
-                        f"請先在 Telegram 搜尋並打開 {bot_username} ( https://t.me/{bot_username.lstrip('@')} )，"
-                        f"點擊底部的「Start / 開始」(或傳送 /start 給它)，之後系統就能自動推播給您！"
+                        payload={"chat_id": chat_id, "text": text, "disable_web_page_preview": True},
+                        timeout_sec=10.0,
+                        max_attempts=3,
                     )
+                    if status2 == 200 and resp2_json.get("ok"):
+                        return self._record_telegram_success(race_id, race_no, msg_type, text, now)
+                    err_desc = str(resp2_json.get("description") or f"HTTP {status2}")
+
+                # Fetch bot username via getMe to give exact activation instructions
+                bot_username = "您的Bot"
+                try:
+                    me_status, me_json = await self._telegram_request_json(
+                        "GET",
+                        f"https://api.telegram.org/bot{token}/getMe",
+                        timeout_sec=6.0,
+                        max_attempts=2,
+                    )
+                    if me_status == 200 and me_json.get("ok") and me_json.get("result", {}).get("username"):
+                        bot_username = "@" + me_json["result"]["username"]
+                except Exception:
+                    pass
+
+                err_desc = (
+                    f"Bad Request: chat not found — 您的機器人 ({bot_username}) 尚未收到您的啟動指令！"
+                    f"請先在 Telegram 搜尋並打開 {bot_username} ( https://t.me/{bot_username.lstrip('@')} )，"
+                    f"點擊底部的「Start / 開始」(或傳送 /start 給它)，之後系統就能自動推播給您！"
+                )
         except Exception as exc:
             err_desc = str(exc)
 
+        logger.warning("Telegram send failed (%s %s): %s", race_id, msg_type, err_desc)
         with self.db._connect() as conn:
             cur = conn.execute(
                 """
@@ -7967,19 +8119,25 @@ class HkjcQuantEngine:
         }
 
     async def _auto_discover_telegram_chat_id(
-        self, session: aiohttp.ClientSession, token: str
+        self, session: Optional[aiohttp.ClientSession], token: str
     ) -> Optional[str]:
         try:
-            async with session.get(f"https://api.telegram.org/bot{token}/getUpdates", timeout=8) as r:
-                d = await r.json()
-                results = d.get("result") or []
-                for upd in reversed(results):
-                    msg = upd.get("message") or upd.get("channel_post") or upd.get("my_chat_member") or {}
-                    chat = msg.get("chat") or {}
-                    if chat.get("id"):
-                        found_id = str(chat["id"])
-                        self.update_telegram_config({"chat_id": found_id})
-                        return found_id
+            status, d = await self._telegram_request_json(
+                "GET",
+                f"https://api.telegram.org/bot{token}/getUpdates",
+                timeout_sec=8.0,
+                max_attempts=2,
+            )
+            if status != 200:
+                return None
+            results = d.get("result") or []
+            for upd in reversed(results):
+                msg = upd.get("message") or upd.get("channel_post") or upd.get("my_chat_member") or {}
+                chat = msg.get("chat") or {}
+                if chat.get("id"):
+                    found_id = str(chat["id"])
+                    self.update_telegram_config({"chat_id": found_id})
+                    return found_id
         except Exception:
             pass
         return None

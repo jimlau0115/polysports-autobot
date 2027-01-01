@@ -1,10 +1,13 @@
 import json
 import os
+import socket
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
+import aiohttp
 from aiohttp.test_utils import AioHTTPTestCase
 
 from app.database import Database
@@ -319,3 +322,233 @@ class TestHkjcDoubleTrio(unittest.TestCase):
                 asyncio.run(eng.maybe_auto_progress())
                 dt_calls_after = [c for c in sent_calls if c["msg_type"] == "DOUBLE_TRIO_LOCK"]
                 self.assertEqual(len(dt_calls_after), 1)
+
+
+class _FakeResponse:
+    def __init__(self, status: int, data: dict):
+        self.status = status
+        self._data = data
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+    async def json(self, content_type=None):
+        return self._data
+
+
+class TestHkjcTelegramResilience(unittest.TestCase):
+    def test_transient_connection_reset_retries_over_ipv4_and_succeeds(self):
+        import asyncio
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(os.path.join(tmp, "tg_retry.db"))
+            eng = HkjcQuantEngine(db)
+            eng.update_telegram_config(
+                {"enabled": True, "bot_token": "123456:ABCDEF1234567890", "chat_id": "-100123456789"}
+            )
+
+            connector_calls = []
+            post_attempts = {"count": 0}
+
+            def fake_connector(**kwargs):
+                connector_calls.append(kwargs)
+                return object()
+
+            class FakeSession:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, exc_type, exc, tb):
+                    return False
+
+                def post(self, url, json=None):
+                    post_attempts["count"] += 1
+                    idx = post_attempts["count"]
+                    if idx == 1:
+                        raise ConnectionResetError("Connection reset by peer")
+                    if idx == 2:
+                        raise aiohttp.ClientOSError(54, "Connection reset by peer")
+                    return _FakeResponse(200, {"ok": True, "result": {"message_id": 999}})
+
+            with patch("app.hkjc_engine.TELEGRAM_RETRY_BASE_DELAY_SEC", 0.0), \
+                 patch("app.hkjc_engine.aiohttp.TCPConnector", side_effect=fake_connector), \
+                 patch("app.hkjc_engine.aiohttp.ClientSession", FakeSession):
+                res = asyncio.run(
+                    eng.send_telegram_message(
+                        "Test post race message",
+                        race_id="HKJC-2027-01-01-ST-R2",
+                        race_no=2,
+                        msg_type="POST_RACE_REPORT",
+                    )
+                )
+
+            self.assertTrue(res["sent"])
+            self.assertEqual(res["status"], "SENT")
+            self.assertEqual(post_attempts["count"], 3)
+            self.assertEqual(len(connector_calls), 3)
+            for kw in connector_calls:
+                self.assertEqual(kw.get("family"), socket.AF_INET)
+                self.assertTrue(kw.get("force_close"))
+
+            with db._connect() as conn:
+                rows = conn.execute(
+                    "SELECT status FROM hkjc_telegram_logs WHERE race_id = 'HKJC-2027-01-01-ST-R2'"
+                ).fetchall()
+            self.assertEqual([r["status"] for r in rows], ["SENT"])
+
+    def test_permanent_http_400_chat_not_found_does_not_retry_as_transient(self):
+        import asyncio
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(os.path.join(tmp, "tg_400.db"))
+            eng = HkjcQuantEngine(db)
+            eng.update_telegram_config(
+                {"enabled": True, "bot_token": "123456:ABCDEF1234567890", "chat_id": "-100123456789"}
+            )
+
+            counts = {"post": 0, "get_updates": 0, "get_me": 0}
+
+            class FakeSession:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, exc_type, exc, tb):
+                    return False
+
+                def post(self, url, json=None):
+                    counts["post"] += 1
+                    return _FakeResponse(400, {"ok": False, "description": "Bad Request: chat not found"})
+
+                def get(self, url):
+                    if "getUpdates" in url:
+                        counts["get_updates"] += 1
+                        return _FakeResponse(200, {"ok": True, "result": []})
+                    counts["get_me"] += 1
+                    return _FakeResponse(200, {"ok": True, "result": {"username": "TestQuantBot"}})
+
+            with patch("app.hkjc_engine.TELEGRAM_RETRY_BASE_DELAY_SEC", 0.0), \
+                 patch("app.hkjc_engine.aiohttp.TCPConnector", return_value=object()), \
+                 patch("app.hkjc_engine.aiohttp.ClientSession", FakeSession):
+                res = asyncio.run(
+                    eng.send_telegram_message(
+                        "Test msg",
+                        race_id="HKJC-2027-01-01-ST-R2",
+                        race_no=2,
+                        msg_type="POST_RACE_REPORT",
+                    )
+                )
+
+            self.assertFalse(res["sent"])
+            self.assertEqual(res["status"], "ERROR")
+            self.assertEqual(counts["post"], 1)
+            self.assertEqual(counts["get_updates"], 1)
+            self.assertEqual(counts["get_me"], 1)
+            self.assertIn("@TestQuantBot", res["message"])
+
+            with db._connect() as conn:
+                rows = conn.execute("SELECT status FROM hkjc_telegram_logs").fetchall()
+            self.assertEqual([r["status"] for r in rows], ["ERROR"])
+
+    def test_maybe_auto_progress_retries_recent_post_race_error_and_skips_stale_or_capped(self):
+        import asyncio
+
+        def _make_settled_race(race_id: str, race_no: int):
+            r = _make_sample_race(race_id, race_no, -30.0 * race_no)
+            r["status"] = "SETTLED"
+            r["hkjc_status"] = "RESULT"
+            r["settlement"] = {
+                "race_id": race_id,
+                "race_no": race_no,
+                "race_name": r["race_name"],
+                "winner_no": 1,
+                "second_no": 2,
+                "third_no": 3,
+                "dividends": {
+                    "WIN": {"dividend_per_10": 35.0},
+                    "QUINELLA": {"combination": "1-2", "dividend_per_10": 85.0},
+                    "TRIO": {"combination": "1-2-3", "dividend_per_10": 210.0},
+                },
+                "full_order": [
+                    {"horse_no": 1, "horse_name_ch": "測試駒1", "market_win_odds": 3.5},
+                    {"horse_no": 2, "horse_name_ch": "測試駒2", "market_win_odds": 5.5},
+                    {"horse_no": 3, "horse_name_ch": "測試駒3", "market_win_odds": 7.5},
+                ],
+                "comparison": {"old_version": "4.1.0", "new_version": "4.1.1", "winner_rank_benter2": 1},
+            }
+            return r
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(os.path.join(tmp, "tg_post_retry.db"))
+            eng = HkjcQuantEngine(db)
+            eng.meeting_info = {
+                "date": "2027-01-01",
+                "venue_code": "ST",
+                "venue_name": "沙田",
+                "is_local_hk": True,
+            }
+            eng.update_telegram_config(
+                {"enabled": True, "auto_push_post_race": True, "bot_token": "123456:ABCDEF1234567890", "chat_id": "-100123456789"}
+            )
+            r1 = _make_settled_race("HKJC-2027-01-01-ST-R1", 1)
+            r2 = _make_settled_race("HKJC-2027-01-01-ST-R2", 2)
+            r3 = _make_settled_race("HKJC-2027-01-01-ST-R3", 3)
+            eng.races = [r1, r2, r3]
+            eng._last_gql_sync_mono = 1e12
+
+            now_dt = datetime.now(timezone.utc)
+            recent_iso = (now_dt - timedelta(minutes=10)).isoformat()
+            stale_iso = (now_dt - timedelta(hours=8)).isoformat()
+            with db._connect() as conn:
+                # R1: 1 recent error -> should retry
+                conn.execute(
+                    "INSERT INTO hkjc_telegram_logs (race_id, race_no, msg_type, status, message_text, error_detail, created_at) VALUES (?, 1, 'POST_RACE_REPORT', 'ERROR', 'msg', 'reset', ?)",
+                    (r1["race_id"], recent_iso),
+                )
+                # R2: 1 stale error (>6h) -> should NOT retry
+                conn.execute(
+                    "INSERT INTO hkjc_telegram_logs (race_id, race_no, msg_type, status, message_text, error_detail, created_at) VALUES (?, 2, 'POST_RACE_REPORT', 'ERROR', 'msg', 'reset', ?)",
+                    (r2["race_id"], stale_iso),
+                )
+                # R3: 8 recent errors (>=8 cap) -> should NOT retry
+                for _ in range(8):
+                    conn.execute(
+                        "INSERT INTO hkjc_telegram_logs (race_id, race_no, msg_type, status, message_text, error_detail, created_at) VALUES (?, 3, 'POST_RACE_REPORT', 'ERROR', 'msg', 'reset', ?)",
+                        (r3["race_id"], recent_iso),
+                    )
+
+            eng._tg_retry_after_mono[f"POST:{r1['race_id']}"] = time.monotonic() + 10.0
+            self.assertEqual(eng.recommended_loop_interval_sec(), 15)
+            eng._tg_retry_after_mono.clear()
+
+            sent_calls = []
+
+            async def fake_send(text: str, race_id: str = "", race_no: int = 0, msg_type: str = "PRE_RACE_STRATEGY"):
+                sent_calls.append({"race_id": race_id, "race_no": race_no, "msg_type": msg_type, "text": text})
+                with db._connect() as conn:
+                    conn.execute(
+                        "INSERT INTO hkjc_telegram_logs (race_id, race_no, msg_type, status, message_text, error_detail, created_at) VALUES (?, ?, ?, 'SENT', ?, '', ?)",
+                        (race_id, race_no, msg_type, text, datetime.now(timezone.utc).isoformat()),
+                    )
+                return {"sent": True, "status": "SENT"}
+
+            with patch.object(eng, "sync_live_hkjc_data", AsyncMock()), \
+                 patch.object(eng, "send_telegram_message", side_effect=fake_send):
+                changed1 = asyncio.run(eng.maybe_auto_progress())
+                self.assertTrue(changed1)
+                self.assertEqual(len(sent_calls), 1)
+                self.assertEqual(sent_calls[0]["race_id"], r1["race_id"])
+                self.assertEqual(sent_calls[0]["msg_type"], "POST_RACE_REPORT")
+                self.assertEqual(eng.recommended_loop_interval_sec(), 120)
+
+                # Second tick must NOT re-send R1
+                asyncio.run(eng.maybe_auto_progress())
+                self.assertEqual(len(sent_calls), 1)
