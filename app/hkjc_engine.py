@@ -808,6 +808,8 @@ class HkjcQuantEngine:
         self.races: List[Dict[str, Any]] = []
         self.triple_trio_pools: List[Dict[str, Any]] = []
         self.triple_trio: Optional[Dict[str, Any]] = None
+        self.double_trio_pools: List[Dict[str, Any]] = []
+        self.double_trio: Optional[Dict[str, Any]] = None
         self.jkc_points: Dict[str, float] = {}
         self.tnc_points: Dict[str, float] = {}
         self.last_sync_at: Optional[str] = None
@@ -1365,6 +1367,23 @@ class HkjcQuantEngine:
                     updated_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS hkjc_double_trio_predictions (
+                    pool_id TEXT PRIMARY KEY,
+                    meeting_date TEXT NOT NULL,
+                    venue_code TEXT NOT NULL,
+                    dt_no INTEGER NOT NULL DEFAULT 0,
+                    leg_races_json TEXT NOT NULL,
+                    jackpot_hkd REAL DEFAULT 0.0,
+                    estimated_dividend_hkd REAL DEFAULT 0.0,
+                    pool_investment_hkd REAL DEFAULT 0.0,
+                    model_version TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'PREDICTING', -- PREDICTING, LOCKED_AT_T3, SETTLED
+                    locked_at TEXT,
+                    settled_at TEXT,
+                    updated_at TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS hkjc_odds_snapshots (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     race_id TEXT NOT NULL,
@@ -1747,7 +1766,7 @@ class HkjcQuantEngine:
                                 "venueCode": venue,
                                 "foOddsTypes": ["JKC", "TNC"],
                                 "foFilter": ["top"],
-                                "resultOddsType": ["WIN", "PLA", "QIN", "QPL", "FCT", "TCE", "TRI", "TT"],
+                                "resultOddsType": ["WIN", "PLA", "QIN", "QPL", "FCT", "TCE", "TRI", "TT", "DT"],
                             },
                         },
                         timeout=12,
@@ -2318,6 +2337,7 @@ class HkjcQuantEngine:
             "三重彩": "TCE",
             "三T": "TT",
             "三T(安慰獎)": "TT_CONSOL",
+            "孖T": "DT",
         }
         for t in re.findall(r"<table[^>]*>(.*?)</table>", html, re.S):
             if "競賽事件" in t:
@@ -2446,6 +2466,67 @@ class HkjcQuantEngine:
                     }
                 )
         self.triple_trio_pools = tt_pools
+
+        # Extract official Double Trio (孖T / DT) pool legs, jackpot & estimated dividend metadata
+        jp_by_dt_races: Dict[Tuple[int, ...], Dict[str, Any]] = {}
+        for jp in meeting.get("jpEsts") or []:
+            if jp.get("oddsType") == "DT":
+                legs = tuple(int(x) for x in ((jp.get("leg") or {}).get("races") or []))
+                if legs:
+                    jp_by_dt_races[legs] = jp
+
+        dt_pools: List[Dict[str, Any]] = []
+        seen_dt_legs = set()
+        for pinv in meeting.get("poolInvs") or []:
+            if pinv.get("oddsType") == "DT":
+                legs = [int(x) for x in ((pinv.get("leg") or {}).get("races") or [])]
+                if len(legs) == 2:
+                    t_key = tuple(legs)
+                    seen_dt_legs.add(t_key)
+                    jp_info = jp_by_dt_races.get(t_key) or {}
+                    dt_no = int((pinv.get("leg") or {}).get("number") or (jp_info.get("leg") or {}).get("number") or 0)
+                    try:
+                        inv_val = float(pinv.get("investment") or 0.0)
+                    except Exception:
+                        inv_val = 0.0
+                    try:
+                        jp_val = float(jp_info.get("jackpot") or 0.0)
+                    except Exception:
+                        jp_val = 0.0
+                    try:
+                        est_val = float(jp_info.get("estimatedDividend") or 0.0)
+                    except Exception:
+                        est_val = 0.0
+                    dt_pools.append(
+                        {
+                            "pool_id": str(pinv.get("id") or f"MTG_{m_date.replace('-', '')}_{venue}_DT_{dt_no}_{legs[0]}"),
+                            "dt_no": dt_no,
+                            "leg_races": legs,
+                            "status": str(pinv.get("status") or "OPEN"),
+                            "sell_status": str(pinv.get("sellStatus") or "START_SELL"),
+                            "investment_hkd": inv_val,
+                            "jackpot_hkd": jp_val,
+                            "estimated_dividend_hkd": est_val,
+                        }
+                    )
+        for t_key, jp_info in jp_by_dt_races.items():
+            if t_key not in seen_dt_legs and len(t_key) == 2:
+                legs = list(t_key)
+                dt_no = int((jp_info.get("leg") or {}).get("number") or 0)
+                dt_pools.append(
+                    {
+                        "pool_id": f"MTG_{m_date.replace('-', '')}_{venue}_DT_{dt_no}_{legs[0]}",
+                        "dt_no": dt_no,
+                        "leg_races": legs,
+                        "status": "DECLARED",
+                        "sell_status": "START_SELL",
+                        "investment_hkd": 0.0,
+                        "jackpot_hkd": float(jp_info.get("jackpot") or 0.0),
+                        "estimated_dividend_hkd": float(jp_info.get("estimatedDividend") or 0.0),
+                    }
+                )
+        dt_pools.sort(key=lambda p: (int(p.get("dt_no") or 0), int((p.get("leg_races") or [0])[0])))
+        self.double_trio_pools = dt_pools
 
         # Audit Fix: When rolling over to a new race meeting date, reset the Fast Intraday Layer
         # (day_draw_bias, day_pace_bias, intraday_jockey_form, intraday_trainer_form) while
@@ -3326,6 +3407,8 @@ class HkjcQuantEngine:
         self._last_recompute_changed = any_recomputed
         if any_recomputed or self.triple_trio is None:
             self.triple_trio = self._build_triple_trio_prediction()
+        if any_recomputed or self.double_trio is None:
+            self.double_trio = self._build_double_trio_prediction()
 
     def _evaluate_race_models(
         self, race: Dict[str, Any], model_state: Dict[str, Any], cfg: Dict[str, Any]
@@ -6302,6 +6385,7 @@ class HkjcQuantEngine:
             conn.execute("DELETE FROM hkjc_paper_bets")
             conn.execute("DELETE FROM hkjc_race_results")
             conn.execute("DELETE FROM hkjc_triple_trio_predictions")
+            conn.execute("DELETE FROM hkjc_double_trio_predictions")
             if reset_model_weights:
                 conn.execute("DELETE FROM hkjc_shadow_bets")
                 conn.execute("DELETE FROM hkjc_model_evolutions")
@@ -6375,6 +6459,14 @@ class HkjcQuantEngine:
         with self.db._connect() as conn:
             row = conn.execute(
                 "SELECT id FROM hkjc_telegram_logs WHERE race_id = ? AND msg_type = 'TRIPLE_TRIO_LOCK' AND status IN ('SENT', 'QUEUED_PREVIEW') LIMIT 1",
+                (pool_id,),
+            ).fetchone()
+            return bool(row)
+
+    def _has_double_trio_push(self, pool_id: str) -> bool:
+        with self.db._connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM hkjc_telegram_logs WHERE race_id = ? AND msg_type = 'DOUBLE_TRIO_LOCK' AND status IN ('SENT', 'QUEUED_PREVIEW') LIMIT 1",
                 (pool_id,),
             ).fetchone()
             return bool(row)
@@ -6873,6 +6965,415 @@ class HkjcQuantEngine:
             msg_type="TRIPLE_TRIO_STRATEGY",
         )
 
+    def _select_featured_double_trio_pool(self, pool_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        if not self.double_trio_pools:
+            return None
+        if pool_id:
+            return next((p for p in self.double_trio_pools if p.get("pool_id") == pool_id), None)
+        return max(
+            self.double_trio_pools,
+            key=lambda p: (
+                1 if float(p.get("jackpot_hkd") or 0.0) > 0.0 else 0,
+                float(p.get("jackpot_hkd") or 0.0),
+                float(p.get("estimated_dividend_hkd") or 0.0),
+                int(p.get("dt_no") or 0),
+            ),
+        )
+
+    def _compute_fresh_double_trio_payload(self, pool_meta: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        leg_nos = pool_meta.get("leg_races") or []
+        if len(leg_nos) != 2:
+            return None
+        race_by_no = {int(r["race_no"]): r for r in self.races}
+        leg_races = [race_by_no.get(int(n)) for n in leg_nos]
+        if any(r is None for r in leg_races):
+            return None
+
+        jp_val = float(pool_meta.get("jackpot_hkd") or 0.0)
+        pool_inv_val = max(500000.0, float(pool_meta.get("investment_hkd") or 0.0))
+        eff_payout_ratio = 0.75 + (jp_val / max(pool_inv_val, 1500000.0)) * 0.45
+        leg_evals = [self._evaluate_tt_leg_candidates(r, payout_ratio=eff_payout_ratio) for r in leg_races]
+        if any(not le["core_option"] for le in leg_evals):
+            return None
+
+        core_legs = [dict(le["core_option"]) for le in leg_evals]
+        while (core_legs[0]["combos"] * core_legs[1]["combos"]) > 25:
+            idx_max = max(range(2), key=lambda i: (core_legs[i]["combos"], -core_legs[i]["b2_hit_prob"]))
+            smaller = [
+                o for o in leg_evals[idx_max]["all_options"]
+                if o["combos"] < core_legs[idx_max]["combos"]
+            ]
+            if not smaller:
+                break
+            core_legs[idx_max] = max(smaller, key=lambda o: o["eff_compact"])
+
+        bal_legs = [dict(le["balanced_option"] or le["core_option"]) for le in leg_evals]
+        while (bal_legs[0]["combos"] * bal_legs[1]["combos"]) > 60:
+            idx_max = max(range(2), key=lambda i: (bal_legs[i]["combos"], -bal_legs[i]["b2_hit_prob"]))
+            smaller = [
+                o for o in leg_evals[idx_max]["all_options"]
+                if o["combos"] < bal_legs[idx_max]["combos"]
+            ]
+            if not smaller:
+                break
+            bal_legs[idx_max] = max(smaller, key=lambda o: o["eff_balanced"])
+
+        def _summarize_dt_ticket(ticket_legs: List[Dict[str, Any]], label: str) -> Dict[str, Any]:
+            c_tot = max(1, ticket_legs[0]["combos"] * ticket_legs[1]["combos"])
+            p1, p2 = [max(1e-4, float(x["b2_hit_prob"])) for x in ticket_legs]
+            q1, q2 = [max(1e-4, float(x["pub_hit_prob"])) for x in ticket_legs]
+            p_full = p1 * p2
+            q_full = q1 * q2
+            edge_pct = ((p_full / max(1e-7, q_full)) - 1.0) * 100.0
+            est_ev_pct = ((p_full / max(1e-7, q_full)) * eff_payout_ratio - 1.0) * 100.0
+
+            cfg = self.get_config()
+            bankroll = self._get_current_bankroll_hkd(cfg)
+            max_dt_budget = max(40.0, min(1200.0, bankroll * 0.025))
+            if c_tot * 10.0 <= max_dt_budget:
+                unit_hkd = 10.0
+            elif c_tot * 5.0 <= max_dt_budget:
+                unit_hkd = 5.0
+            elif c_tot * 2.0 <= max_dt_budget:
+                unit_hkd = 2.0
+            else:
+                unit_hkd = 1.0
+            total_cost_hkd = round(c_tot * unit_hkd, 0)
+            flexi_str = "每注全注 HK$10" if unit_hkd >= 10 else f"彈性投注 HK${unit_hkd:g}/注"
+            return {
+                "label": label,
+                "total_combos": c_tot,
+                "unit_hkd": unit_hkd,
+                "flexi_label": flexi_str,
+                "total_cost_hkd": total_cost_hkd,
+                "full_hit_prob_pct": round(p_full * 100.0, 2),
+                "pub_hit_prob_pct": round(q_full * 100.0, 2),
+                "model_vs_pub_edge_pct": round(edge_pct, 1),
+                "est_ev_pct": round(est_ev_pct, 1),
+                "legs": [
+                    {
+                        "leg_no": i + 1,
+                        "race_no": leg_evals[i]["race_no"],
+                        "bankers": ticket_legs[i]["bankers"],
+                        "legs": ticket_legs[i]["legs"],
+                        "formula": ticket_legs[i]["formula"],
+                        "style_label": ticket_legs[i]["style_label"],
+                        "combos": ticket_legs[i]["combos"],
+                        "b2_hit_prob": ticket_legs[i]["b2_hit_prob"],
+                        "covered_trios": ticket_legs[i]["covered_trios"],
+                    }
+                    for i in range(2)
+                ],
+                "ticket_code": f"R{leg_evals[0]['race_no']}:[{ticket_legs[0]['formula']}] × R{leg_evals[1]['race_no']}:[{ticket_legs[1]['formula']}]",
+            }
+
+        dt_no = int(pool_meta.get("dt_no") or 0)
+        core_ticket = _summarize_dt_ticket(core_legs, f"精選重心第{dt_no}口孖T (Core)")
+        balanced_ticket = _summarize_dt_ticket(bal_legs, f"穩健護航第{dt_no}口孖T (Balanced)")
+        leg1_r = leg_races[0]
+        mins_to_leg1 = _compute_minutes_to_post(leg1_r.get("post_time_iso", ""))
+        m_state = self.get_model_state()
+
+        if jp_val > 0:
+            status_label = (
+                f"⏱️ 距第 {leg_nos[0]} 場頭關開跑 {_format_minutes_countdown(mins_to_leg1)} · 將於頭關前 3 分鐘鎖定並推播 TG"
+                if (mins_to_leg1 is None or mins_to_leg1 > 3.15)
+                else "🎯 已進入孖T頭關前 3 分鐘鎖定推播窗口"
+            )
+        else:
+            status_label = f"📊 第 {dt_no} 口孖T 量化預測觀察中（無多寶，可手動推送 TG）"
+
+        return {
+            "pool_id": pool_meta["pool_id"],
+            "dt_no": dt_no,
+            "meeting_date": self.meeting_info.get("date", ""),
+            "venue_code": self.meeting_info.get("venue_code", ""),
+            "venue_name": self.meeting_info.get("venue_name", ""),
+            "leg_races": [int(x) for x in leg_nos],
+            "leg1_race_id": leg1_r["race_id"],
+            "leg1_post_time_iso": leg1_r.get("post_time_iso", ""),
+            "leg1_scheduled_time": leg1_r.get("scheduled_time", ""),
+            "minutes_to_leg1": mins_to_leg1,
+            "jackpot_hkd": jp_val,
+            "estimated_dividend_hkd": float(pool_meta.get("estimated_dividend_hkd") or 0.0),
+            "pool_investment_hkd": float(pool_meta.get("investment_hkd") or 0.0),
+            "sell_status": pool_meta.get("sell_status", "START_SELL"),
+            "model_version": m_state.get("version", "2.0.0"),
+            "day_draw_bias": float(m_state.get("day_draw_bias", 0.0)),
+            "day_pace_bias": float(m_state.get("day_pace_bias", 0.0)),
+            "status": "OBSERVING",
+            "status_label": status_label,
+            "legs_detail": [
+                {
+                    "leg_no": i + 1,
+                    "race_id": leg_evals[i]["race_id"],
+                    "race_no": leg_evals[i]["race_no"],
+                    "race_name": leg_evals[i]["race_name"],
+                    "scheduled_time": leg_evals[i]["scheduled_time"],
+                    "distance_m": leg_evals[i]["distance_m"],
+                    "race_class": leg_evals[i]["race_class"],
+                    "competitiveness": leg_evals[i]["competitiveness"],
+                    "has_live_odds": leg_evals[i]["has_live_odds"],
+                    "top_contenders": leg_evals[i]["top_contenders"],
+                }
+                for i in range(2)
+            ],
+            "core_ticket": core_ticket,
+            "balanced_ticket": balanced_ticket,
+            "leg_outcomes": [],
+            "official_dividends": {},
+        }
+
+    def _annotate_dt_live_outcomes(self, dt_payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Updates leg-by-leg pass/fail progress & official 孖T dividends against actual HKJC results."""
+        leg_nos = dt_payload.get("leg_races") or []
+        race_by_no = {int(r["race_no"]): r for r in self.races}
+        core_legs = (dt_payload.get("core_ticket") or {}).get("legs") or []
+        bal_legs = (dt_payload.get("balanced_ticket") or {}).get("legs") or []
+
+        leg_outcomes: List[Dict[str, Any]] = []
+        dt_divs: Dict[str, Any] = {}
+        all_legs_done = True
+
+        for i, r_no in enumerate(leg_nos):
+            r = race_by_no.get(int(r_no))
+            actual_top3: List[int] = []
+            if r:
+                if r.get("status") == "SETTLED" and r.get("settlement"):
+                    st = r["settlement"]
+                    actual_top3 = sorted([int(st["winner_no"]), int(st["second_no"]), int(st["third_no"])])
+                else:
+                    fin = sorted(
+                        [ru for ru in r.get("runners", []) if ru.get("_actual_final_pos") in (1, 2, 3)],
+                        key=lambda x: x["_actual_final_pos"],
+                    )
+                    if len(fin) >= 3:
+                        actual_top3 = sorted(int(x["horse_no"]) for x in fin[:3])
+
+                raw_list = (r.get("_official_divs_raw") or {}).get("DT") or ((r.get("_lr_cache") or {}).get("parsed_divs") or {}).get("DT") or []
+                for item in raw_list:
+                    d_amt = _parse_div_float(item.get("div"), 0.0)
+                    if d_amt > 0:
+                        dt_divs["DT"] = {
+                            "combination": str(item.get("winComb") or ""),
+                            "dividend_per_10": d_amt,
+                        }
+
+            if len(actual_top3) == 3:
+                top3_key = f"{actual_top3[0]}-{actual_top3[1]}-{actual_top3[2]}"
+                core_cov = (core_legs[i].get("covered_trios") or []) if i < len(core_legs) else []
+                bal_cov = (bal_legs[i].get("covered_trios") or []) if i < len(bal_legs) else []
+                leg_outcomes.append(
+                    {
+                        "leg_no": i + 1,
+                        "race_no": int(r_no),
+                        "finished": True,
+                        "actual_top3": actual_top3,
+                        "top3_key": top3_key,
+                        "core_hit": top3_key in core_cov,
+                        "balanced_hit": top3_key in bal_cov,
+                    }
+                )
+            else:
+                all_legs_done = False
+                leg_outcomes.append(
+                    {
+                        "leg_no": i + 1,
+                        "race_no": int(r_no),
+                        "finished": False,
+                        "actual_top3": [],
+                        "top3_key": "",
+                        "core_hit": None,
+                        "balanced_hit": None,
+                    }
+                )
+
+        dt_payload["leg_outcomes"] = leg_outcomes
+        dt_payload["official_dividends"] = dt_divs
+
+        if leg_nos:
+            first_r = race_by_no.get(int(leg_nos[0]))
+            if first_r:
+                dt_payload["minutes_to_leg1"] = _compute_minutes_to_post(first_r.get("post_time_iso", ""))
+
+        if all_legs_done and len(leg_outcomes) == 2:
+            c1, c2 = [lo["core_hit"] for lo in leg_outcomes]
+            b1, b2 = [lo["balanced_hit"] for lo in leg_outcomes]
+            if (b1 and b2) or (c1 and c2):
+                dt_payload["status"] = "SETTLED_HIT"
+                dt_payload["status_label"] = "🏆 孖T正獎全中！" + ("（重心注同中！）" if (c1 and c2) else "（護航組合命中！）")
+            else:
+                dt_payload["status"] = "SETTLED_MISSED"
+                hit_cnt = sum(1 for lo in leg_outcomes if lo["balanced_hit"])
+                dt_payload["status_label"] = f"🏁 本期孖T已完賽（穩健組合過 {hit_cnt}/2 關）"
+        elif any(lo["finished"] for lo in leg_outcomes):
+            done_cnt = sum(1 for lo in leg_outcomes if lo["finished"])
+            hit_cnt = sum(1 for lo in leg_outcomes if lo["balanced_hit"])
+            dt_payload["status"] = "IN_PROGRESS"
+            dt_payload["status_label"] = f"🔥 孖T進行中：已完成 {done_cnt}/2 關（暫過 {hit_cnt}/{done_cnt} 關）"
+
+        return dt_payload
+
+    def _build_double_trio_prediction(
+        self, force_lock: bool = False, pool_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        if not self.double_trio_pools or not self.races:
+            return None
+        pool_meta = self._select_featured_double_trio_pool(pool_id=pool_id)
+        if not pool_meta:
+            return None
+        target_pool_id = pool_meta["pool_id"]
+        now = utc_now_iso()
+
+        with self.db._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM hkjc_double_trio_predictions WHERE pool_id = ?",
+                (target_pool_id,),
+            ).fetchone()
+
+        if row and row["status"] in ("LOCKED_AT_T3", "SETTLED") and not force_lock:
+            saved_payload = json.loads(row["payload_json"])
+            saved_payload["pool_investment_hkd"] = float(
+                pool_meta.get("investment_hkd") or saved_payload.get("pool_investment_hkd") or 0.0
+            )
+            saved_payload["jackpot_hkd"] = float(
+                pool_meta.get("jackpot_hkd") or saved_payload.get("jackpot_hkd") or 0.0
+            )
+            saved_payload["estimated_dividend_hkd"] = float(
+                pool_meta.get("estimated_dividend_hkd") or saved_payload.get("estimated_dividend_hkd") or 0.0
+            )
+            annotated = self._annotate_dt_live_outcomes(saved_payload)
+            if annotated.get("status", "").startswith("SETTLED") and row["status"] != "SETTLED":
+                with self.db._connect() as conn:
+                    conn.execute(
+                        "UPDATE hkjc_double_trio_predictions SET status = 'SETTLED', settled_at = ?, payload_json = ?, updated_at = ? WHERE pool_id = ?",
+                        (now, json.dumps(annotated, ensure_ascii=False), now, target_pool_id),
+                    )
+            else:
+                if row["status"] == "LOCKED_AT_T3" and annotated.get("status") not in (
+                    "IN_PROGRESS",
+                    "SETTLED_HIT",
+                    "SETTLED_MISSED",
+                ):
+                    annotated["status"] = "LOCKED_AT_T3"
+                    annotated["status_label"] = (
+                        f"🔒 已於頭關開跑前 3 分鐘鎖定最終孖T策略（{annotated.get('locked_at_hkt', '')} 推播 TG）"
+                    )
+            return annotated
+
+        fresh = self._compute_fresh_double_trio_payload(pool_meta)
+        if not fresh:
+            return None
+
+        annotated = self._annotate_dt_live_outcomes(fresh)
+        save_status = "LOCKED_AT_T3" if force_lock else "PREDICTING"
+        if force_lock:
+            hkt_now = datetime.now(timezone(timedelta(hours=8))).strftime("%H:%M")
+            annotated["status"] = "LOCKED_AT_T3"
+            annotated["locked_at"] = now
+            annotated["locked_at_hkt"] = hkt_now
+            annotated["status_label"] = f"🔒 已於頭關前 3 分鐘鎖定最終孖T預測（{hkt_now} HKT 推播 TG）"
+
+        with self.db._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO hkjc_double_trio_predictions (
+                    pool_id, meeting_date, venue_code, dt_no, leg_races_json,
+                    jackpot_hkd, estimated_dividend_hkd, pool_investment_hkd,
+                    model_version, payload_json, status, locked_at, settled_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    target_pool_id,
+                    annotated["meeting_date"],
+                    annotated["venue_code"],
+                    int(annotated.get("dt_no") or 0),
+                    json.dumps(annotated["leg_races"]),
+                    annotated["jackpot_hkd"],
+                    annotated["estimated_dividend_hkd"],
+                    annotated["pool_investment_hkd"],
+                    annotated["model_version"],
+                    json.dumps(annotated, ensure_ascii=False),
+                    save_status,
+                    annotated.get("locked_at") if force_lock else (row["locked_at"] if row else None),
+                    annotated.get("settled_at") if save_status == "SETTLED" else None,
+                    now,
+                ),
+            )
+        return annotated
+
+    def _lock_double_trio_prediction(self, pool_id: str) -> Optional[Dict[str, Any]]:
+        locked = self._build_double_trio_prediction(force_lock=True, pool_id=pool_id)
+        if locked and (self.double_trio is None or self.double_trio.get("pool_id") == pool_id):
+            self.double_trio = locked
+        return locked
+
+    def format_double_trio_telegram_message(self, dt_pred: Optional[Dict[str, Any]] = None) -> str:
+        dt = dt_pred or self.double_trio
+        if not dt:
+            raise ValueError("目前賽日尚無孖T (DT) 彩池資訊")
+        legs_str = "・".join(f"第{r}場" for r in dt["leg_races"])
+        core = dt["core_ticket"]
+        bal = dt["balanced_ticket"]
+        dt_no = int(dt.get("dt_no") or 0)
+
+        lines = [
+            f"🎰 {dt['meeting_date']}｜{dt['venue_name']} 第{dt_no}口孖T (DT) 臨場最終預測",
+            f"🏁 孖T關口：{legs_str}（頭關 {dt['leg1_scheduled_time']} HKT 開跑 · T-3m 鎖定）",
+        ]
+        jp_hkd = float(dt.get("jackpot_hkd") or 0.0)
+        est_hkd = float(dt.get("estimated_dividend_hkd") or 0.0)
+        inv_hkd = float(dt.get("pool_investment_hkd") or 0.0)
+        pool_parts = []
+        if jp_hkd > 0:
+            pool_parts.append(f"💰 官方多寶：HK${jp_hkd / 1e4:,.0f}萬")
+        if est_hkd > 0:
+            pool_parts.append(f"頭獎估計派彩：HK${est_hkd / 1e4:,.0f}萬")
+        if inv_hkd > 0:
+            pool_parts.append(f"現時投注額：HK${inv_hkd / 1e4:,.1f}萬")
+        if pool_parts:
+            lines.append("｜".join(pool_parts))
+
+        lines.append("")
+        lines.append("🧬 【Gu-Benter 3.7 分關膽拖心水】")
+        for idx, ld in enumerate(dt.get("legs_detail") or []):
+            bal_l = bal["legs"][idx]
+            core_l = core["legs"][idx]
+            top_names = " / ".join(
+                f"#{c['horse_no']} {c['horse_name_ch']}({c['benter2_place_prob']*100:.0f}%)"
+                for c in (ld.get("top_contenders") or [])[:5]
+            )
+            lines.append(
+                f"第{idx+1}關 (R{ld['race_no']} {ld['distance_m']}m·{ld['competitiveness']})："
+            )
+            lines.append(f"  • 重心：{core_l['formula']} ({core_l['combos']}注 · 命中率 {core_l['b2_hit_prob']*100:.1f}%)")
+            lines.append(f"  • 穩健：{bal_l['formula']} ({bal_l['combos']}注 · 命中率 {bal_l['b2_hit_prob']*100:.1f}%)")
+            lines.append(f"  • 焦點馬：{top_names}")
+
+        lines.append("")
+        lines.append(
+            f"🎯 精選重心：{core['total_combos']} 注 ({core['flexi_label']} · 共 HK${core['total_cost_hkd']:,.0f})"
+            f"｜正獎機率 {core['full_hit_prob_pct']:.2f}% (優勢 {core['model_vs_pub_edge_pct']:+.1f}% · 預估EV {core['est_ev_pct']:+.1f}%)"
+        )
+        lines.append(
+            f"🛡️ 穩健護航：{bal['total_combos']} 注 ({bal['flexi_label']} · 共 HK${bal['total_cost_hkd']:,.0f})"
+            f"｜正獎機率 {bal['full_hit_prob_pct']:.2f}% (優勢 {bal['model_vs_pub_edge_pct']:+.1f}% · 預估EV {bal['est_ev_pct']:+.1f}%)"
+        )
+        return "\n".join(lines)
+
+    async def push_double_trio_to_telegram(self, pool_id: Optional[str] = None) -> Dict[str, Any]:
+        dt = self._build_double_trio_prediction(pool_id=pool_id) or self.double_trio
+        if not dt:
+            raise ValueError("目前賽日尚無孖T (DT) 預測資料")
+        msg_text = self.format_double_trio_telegram_message(dt)
+        leg1_no = int((dt.get("leg_races") or [0])[0])
+        return await self.send_telegram_message(
+            text=msg_text,
+            race_id=dt["pool_id"],
+            race_no=leg1_no,
+            msg_type="DOUBLE_TRIO_STRATEGY",
+        )
+
     def recommended_loop_interval_sec(self) -> int:
         """Adaptive scheduler sleep: 5s near live races, 30s within 3h, 120s when idle/far."""
         if not self.races:
@@ -7000,6 +7501,46 @@ class HkjcQuantEngine:
                             msg_type="TRIPLE_TRIO_LOCK",
                         )
                     did_change = True
+
+        # 3. Check if any Jackpot Double Trio (孖T) Leg 1 is within ~3 minutes of post time (0 <= mins <= 3.15m)
+        for dt_pool in list(self.double_trio_pools):
+            if float(dt_pool.get("jackpot_hkd") or 0.0) <= 0.0:
+                continue
+            dt_legs = dt_pool.get("leg_races") or []
+            if len(dt_legs) != 2:
+                continue
+            dt_pool_id = dt_pool["pool_id"]
+            leg1_no = int(dt_legs[0])
+            leg1_race = next((x for x in self.races if int(x["race_no"]) == leg1_no), None)
+            if not leg1_race or leg1_race["status"] == "SETTLED":
+                continue
+            has_leg1_res = any(ru.get("_actual_final_pos") == 1 for ru in leg1_race.get("runners", []))
+            mins_leg1 = _compute_minutes_to_post(leg1_race.get("post_time_iso", ""))
+            if (
+                not has_leg1_res
+                and leg1_race.get("has_live_odds")
+                and mins_leg1 is not None
+                and 0.0 <= mins_leg1 <= 3.15
+                and not self._has_double_trio_push(dt_pool_id)
+                and now_mono >= self._tg_retry_after_mono.get(dt_pool_id, 0.0)
+            ):
+                if time.monotonic() - self._last_gql_sync_mono >= 3.0:
+                    await self.sync_live_hkjc_data(force_refresh_cards=False)
+                locked_dt = self._lock_double_trio_prediction(dt_pool_id)
+                tg_cfg = self.get_telegram_config(mask_token=True)
+                if locked_dt and tg_cfg.get("enabled", True):
+                    dt_msg = self.format_double_trio_telegram_message(locked_dt)
+                    push_res = await self.send_telegram_message(
+                        text=dt_msg,
+                        race_id=dt_pool_id,
+                        race_no=leg1_no,
+                        msg_type="DOUBLE_TRIO_LOCK",
+                    )
+                    if push_res.get("status") in ("SENT", "QUEUED_PREVIEW"):
+                        self._tg_retry_after_mono.pop(dt_pool_id, None)
+                    else:
+                        self._tg_retry_after_mono[dt_pool_id] = time.monotonic() + 15.0
+                did_change = True
 
         if not cfg.get("auto_live_settle_enabled", True):
             return did_change
@@ -7258,6 +7799,22 @@ class HkjcQuantEngine:
                 lines.append(f"🎰 三T 第 {idx_leg + 1} 關進度：實果({lo['top3_key']})｜重心 {c_ok}｜穩健 {b_ok}")
             if idx_leg == 2 and self.triple_trio.get("status_label"):
                 lines.append(f"🏆 三T總結：{self.triple_trio['status_label']}")
+
+        # Include Double Trio leg progress when settled race is part of featured 孖T
+        if self.double_trio and race_no in (self.double_trio.get("leg_races") or []):
+            idx_dt = self.double_trio["leg_races"].index(race_no)
+            lo_dt = (
+                (self.double_trio.get("leg_outcomes") or [])[idx_dt]
+                if idx_dt < len(self.double_trio.get("leg_outcomes") or [])
+                else None
+            )
+            dt_no = int(self.double_trio.get("dt_no") or 0)
+            if lo_dt and lo_dt.get("finished"):
+                c_ok = "✅ 中" if lo_dt.get("core_hit") else "❌ 未中"
+                b_ok = "✅ 中" if lo_dt.get("balanced_hit") else "❌ 未中"
+                lines.append(f"🎰 第{dt_no}口孖T 第 {idx_dt + 1} 關進度：實果({lo_dt['top3_key']})｜重心 {c_ok}｜穩健 {b_ok}")
+            if idx_dt == 1 and self.double_trio.get("status_label"):
+                lines.append(f"🏆 孖T總結：{self.double_trio['status_label']}")
 
         old_v = comp.get("old_version", "-")
         new_v = comp.get("new_version", "-")
@@ -7849,6 +8406,7 @@ class HkjcQuantEngine:
             "next_open_race_id": next_open_race["race_id"] if next_open_race else None,
             "races": clean_races,
             "triple_trio": self.triple_trio,
+            "double_trio": self.double_trio,
             "paper_bets": bets,
             "evolutions": evolutions,
             "telegram": self.get_telegram_config(mask_token=True),

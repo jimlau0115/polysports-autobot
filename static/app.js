@@ -414,6 +414,7 @@
     renderRunnersTable(selectedRace);
     renderExoticGrid(selectedRace);
     renderTripleTrio(hkjc.triple_trio);
+    renderDoubleTrio(hkjc.double_trio);
     renderBetsSidebar(bets, selectedRace.race_id);
     renderShadowAnalytics(hkjc.analytics || null);
     renderModelSidebar(mState, evolutions);
@@ -1169,46 +1170,45 @@
       .join("");
   }
 
-  function renderTripleTrio(tt) {
-    const panel = $("hkjc-triple-trio-panel");
-    const body = $("hkjc-triple-trio-body");
+  function renderMultiLegTrioPanel(data, opts) {
+    const panel = $(opts.panelId);
+    const body = $(opts.bodyId);
     if (!panel || !body) return;
-    if (!tt || !Array.isArray(tt.leg_races) || tt.leg_races.length !== 3) {
+    if (!data || !Array.isArray(data.leg_races) || data.leg_races.length !== opts.expectedLegs) {
       panel.classList.add("hidden");
       body.innerHTML = "";
       return;
     }
 
     panel.classList.remove("hidden");
-    const legsBadge = $("hkjc-tt-legs-badge");
+    const legsBadge = $(opts.legsBadgeId);
     if (legsBadge) {
-      legsBadge.textContent = `第 ${tt.leg_races.join("・")} 場 (頭關 ${tt.leg1_scheduled_time || ""} HKT)`;
+      legsBadge.textContent = opts.formatLegsBadge(data);
     }
-    const statusBadge = $("hkjc-tt-status-badge");
+    const statusBadge = $(opts.statusBadgeId);
     if (statusBadge) {
-      statusBadge.textContent = tt.status_label || "將於頭關前 5 分鐘鎖定並推播 TG";
+      statusBadge.textContent = data.status_label || opts.defaultStatusLabel;
       statusBadge.className =
-        tt.status === "SETTLED_HIT" || tt.status === "LOCKED_AT_T5"
+        data.status === "SETTLED_HIT" || data.status === opts.lockedStatus
           ? "badge badge-sage-soft"
-          : tt.status === "SETTLED_CONSOLATION" || tt.status === "IN_PROGRESS"
+          : data.status === "SETTLED_CONSOLATION" || data.status === "IN_PROGRESS"
           ? "badge badge-warning"
           : "badge badge-white";
     }
 
-    const core = tt.core_ticket || {};
-    const bal = tt.balanced_ticket || {};
-    const jpVal = Number(tt.jackpot_hkd || 0);
-    const estVal = Number(tt.estimated_dividend_hkd || 0);
-    const invVal = Number(tt.pool_investment_hkd || 0);
+    const core = data.core_ticket || {};
+    const bal = data.balanced_ticket || {};
+    const jpVal = Number(data.jackpot_hkd || 0);
+    const estVal = Number(data.estimated_dividend_hkd || 0);
+    const invVal = Number(data.pool_investment_hkd || 0);
 
     const metaHtml = `
       <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:12px;">
         ${jpVal > 0 ? `<span class="badge badge-warning mono-num">官方多寶 ${fmtHkd(jpVal)}</span>` : ""}
         ${estVal > 0 ? `<span class="badge badge-sage-soft mono-num">頭獎估計派彩 ${fmtHkd(estVal)}</span>` : ""}
         <span class="badge badge-white mono-num">即時彩池投注額 ${fmtHkd(invVal)}</span>
-        <span class="badge badge-white mono-num">模型版本 v${escapeHtml(tt.model_version || "3.7.0")}</span>
-        ${tt.official_dividends?.TT ? `<span class="badge badge-sage mono-num">官方三T派彩 HK$${Number(tt.official_dividends.TT.dividend_per_10).toLocaleString()}</span>` : ""}
-        ${tt.official_dividends?.TT_CONSOL ? `<span class="badge badge-warning mono-num">安慰獎 HK$${Number(tt.official_dividends.TT_CONSOL.dividend_per_10).toLocaleString()}</span>` : ""}
+        <span class="badge badge-white mono-num">模型版本 v${escapeHtml(data.model_version || "3.7.0")}</span>
+        ${opts.renderDivBadges(data)}
       </div>
     `;
 
@@ -1220,17 +1220,17 @@
     const summaryHtml = `
       <div class="tt-summary-grid">
         ${summaryTickets
-          .map(({ cls, tagCls, data }) => `
+          .map(({ cls, tagCls, data: ticket }) => `
             <article class="${cls}">
               <header>
-                <h3>${escapeHtml(data.label || "三T推薦")}</h3>
-                <span class="badge ${tagCls} mono-num">${data.total_combos || 0} 注 · ${escapeHtml(data.flexi_label || "")} · 共 ${fmtHkd(data.total_cost_hkd)}</span>
+                <h3>${escapeHtml(ticket.label || opts.fallbackTicketLabel)}</h3>
+                <span class="badge ${tagCls} mono-num">${ticket.total_combos || 0} 注 · ${escapeHtml(ticket.flexi_label || "")} · 共 ${fmtHkd(ticket.total_cost_hkd)}</span>
               </header>
-              <p class="tt-ticket-code mono-num">${escapeHtml(data.ticket_code || "-")}</p>
+              <p class="tt-ticket-code mono-num">${escapeHtml(ticket.ticket_code || "-")}</p>
               <div class="mono-num text-muted" style="font-size:12px;">
-                正獎命中率 <strong class="text-sage">${Number(data.full_hit_prob_pct || 0).toFixed(2)}%</strong> ·
-                安慰獎 <strong class="text-amber">${Number(data.consolation_prob_pct || 0).toFixed(1)}%</strong> ·
-                相對公眾優勢 <strong class="text-sage">${Number(data.model_vs_pub_edge_pct || 0) >= 0 ? "+" : ""}${Number(data.model_vs_pub_edge_pct || 0).toFixed(1)}%</strong>
+                正獎命中率 <strong class="text-sage">${Number(ticket.full_hit_prob_pct || 0).toFixed(2)}%</strong> ·
+                ${opts.renderExtraTicketMetric(ticket)} ·
+                相對公眾優勢 <strong class="text-sage">${Number(ticket.model_vs_pub_edge_pct || 0) >= 0 ? "+" : ""}${Number(ticket.model_vs_pub_edge_pct || 0).toFixed(1)}%</strong>
               </div>
             </article>
           `)
@@ -1238,8 +1238,8 @@
       </div>
     `;
 
-    const legsDetail = tt.legs_detail || [];
-    const legOutcomes = tt.leg_outcomes || [];
+    const legsDetail = data.legs_detail || [];
+    const legOutcomes = data.leg_outcomes || [];
     const legsHtml = `
       <div class="tt-legs-grid">
         ${legsDetail
@@ -1289,6 +1289,47 @@
     `;
 
     body.innerHTML = metaHtml + summaryHtml + legsHtml;
+  }
+
+  function renderTripleTrio(tt) {
+    renderMultiLegTrioPanel(tt, {
+      panelId: "hkjc-triple-trio-panel",
+      bodyId: "hkjc-triple-trio-body",
+      legsBadgeId: "hkjc-tt-legs-badge",
+      statusBadgeId: "hkjc-tt-status-badge",
+      expectedLegs: 3,
+      lockedStatus: "LOCKED_AT_T5",
+      defaultStatusLabel: "將於頭關前 5 分鐘鎖定並推播 TG",
+      fallbackTicketLabel: "三T推薦",
+      formatLegsBadge: (d) => `第 ${d.leg_races.join("・")} 場 (頭關 ${d.leg1_scheduled_time || ""} HKT)`,
+      renderDivBadges: (d) => `
+        ${d.official_dividends?.TT ? `<span class="badge badge-sage mono-num">官方三T派彩 HK$${Number(d.official_dividends.TT.dividend_per_10).toLocaleString()}</span>` : ""}
+        ${d.official_dividends?.TT_CONSOL ? `<span class="badge badge-warning mono-num">安慰獎 HK$${Number(d.official_dividends.TT_CONSOL.dividend_per_10).toLocaleString()}</span>` : ""}
+      `,
+      renderExtraTicketMetric: (t) => `安慰獎 <strong class="text-amber">${Number(t.consolation_prob_pct || 0).toFixed(1)}%</strong>`,
+    });
+  }
+
+  function renderDoubleTrio(dt) {
+    renderMultiLegTrioPanel(dt, {
+      panelId: "hkjc-double-trio-panel",
+      bodyId: "hkjc-double-trio-body",
+      legsBadgeId: "hkjc-dt-legs-badge",
+      statusBadgeId: "hkjc-dt-status-badge",
+      expectedLegs: 2,
+      lockedStatus: "LOCKED_AT_T3",
+      defaultStatusLabel: "將於頭關前 3 分鐘鎖定並推播 TG",
+      fallbackTicketLabel: "孖T推薦",
+      formatLegsBadge: (d) => `第 ${d.dt_no || ""} 口 · 第 ${d.leg_races.join("・")} 場 (頭關 ${d.leg1_scheduled_time || ""} HKT)`,
+      renderDivBadges: (d) =>
+        d.official_dividends?.DT
+          ? `<span class="badge badge-sage mono-num">官方孖T派彩 HK$${Number(d.official_dividends.DT.dividend_per_10).toLocaleString()}</span>`
+          : "",
+      renderExtraTicketMetric: (t) => {
+        const ev = Number(t.est_ev_pct || 0);
+        return `預估EV <strong class="${ev >= 0 ? "text-sage" : "text-amber"}">${ev >= 0 ? "+" : ""}${ev.toFixed(1)}%</strong>`;
+      },
+    });
   }
 
   function renderBetsSidebar(bets, currentRaceId) {
@@ -1691,6 +1732,8 @@
         const logTag =
           l.msg_type === "TRIPLE_TRIO_LOCK" || l.msg_type === "TRIPLE_TRIO_STRATEGY"
             ? `三T (頭關第 ${l.race_no} 場)`
+            : l.msg_type === "DOUBLE_TRIO_LOCK" || l.msg_type === "DOUBLE_TRIO_STRATEGY"
+            ? `孖T (頭關第 ${l.race_no} 場)`
             : l.msg_type === "POST_RACE_REPORT"
             ? `第 ${l.race_no} 場 結算結果`
             : `第 ${l.race_no} 場`;
@@ -2044,6 +2087,20 @@
         showToast(res.push?.message || "已觸發三T (3T) 預測推播至 Telegram");
       } catch (err) {
         showToast(`3T 推播失敗：${err.message}`);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
+    $("hkjc-push-dt-btn")?.addEventListener("click", async () => {
+      const btn = $("hkjc-push-dt-btn");
+      if (btn) btn.disabled = true;
+      try {
+        const res = await apiPost("/api/hkjc/double-trio/push", {});
+        renderHkjc(res.hkjc);
+        selectSubTab($("subtab-tg"));
+        showToast(res.push?.message || "已觸發孖T (DT) 預測推播至 Telegram");
+      } catch (err) {
+        showToast(`孖T 推播失敗：${err.message}`);
       } finally {
         if (btn) btn.disabled = false;
       }

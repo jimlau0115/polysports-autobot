@@ -178,3 +178,144 @@ class TestHkjcSlimServer(AioHTTPTestCase):
         data2 = await resp2.json()
         self.assertTrue(data2["ok"])
         self.assertIn("hkjc", data2)
+        self.assertIn("double_trio", data2["hkjc"])
+
+
+class TestHkjcDoubleTrio(unittest.TestCase):
+    def test_jackpot_dt_selection_persistence_and_message_format(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(os.path.join(tmp, "dt_select.db"))
+            eng = HkjcQuantEngine(db)
+            eng.meeting_info = {
+                "date": "2027-01-01",
+                "venue_code": "ST",
+                "venue_name": "沙田",
+                "is_local_hk": True,
+            }
+            eng.races = [
+                _make_sample_race("HKJC-2027-01-01-ST-R2", 2, 120.0),
+                _make_sample_race("HKJC-2027-01-01-ST-R3", 3, 150.0),
+                _make_sample_race("HKJC-2027-01-01-ST-R10", 10, 360.0),
+                _make_sample_race("HKJC-2027-01-01-ST-R11", 11, 395.0),
+            ]
+            eng.double_trio_pools = [
+                {
+                    "pool_id": "MTG_20270101_0001DT2",
+                    "dt_no": 1,
+                    "leg_races": [2, 3],
+                    "status": "START_SELL",
+                    "sell_status": "START_SELL",
+                    "investment_hkd": 204140.0,
+                    "jackpot_hkd": 0.0,
+                    "estimated_dividend_hkd": 1000000.0,
+                },
+                {
+                    "pool_id": "MTG_20270101_0001DT10",
+                    "dt_no": 5,
+                    "leg_races": [10, 11],
+                    "status": "START_SELL",
+                    "sell_status": "START_SELL",
+                    "investment_hkd": 376821.0,
+                    "jackpot_hkd": 1500000.0,
+                    "estimated_dividend_hkd": 7000000.0,
+                },
+            ]
+
+            eng._recompute_all_races()
+            dt = eng.double_trio
+            self.assertIsNotNone(dt)
+            self.assertEqual(dt["pool_id"], "MTG_20270101_0001DT10")
+            self.assertEqual(dt["dt_no"], 5)
+            self.assertEqual(dt["leg_races"], [10, 11])
+            self.assertEqual(dt["jackpot_hkd"], 1500000.0)
+            self.assertEqual(dt["status"], "OBSERVING")
+            self.assertLessEqual(dt["core_ticket"]["total_combos"], 25)
+            self.assertLessEqual(dt["balanced_ticket"]["total_combos"], 60)
+            self.assertEqual(len(dt["legs_detail"]), 2)
+
+            with db._connect() as conn:
+                row = conn.execute(
+                    "SELECT dt_no, jackpot_hkd, status FROM hkjc_double_trio_predictions WHERE pool_id = ?",
+                    ("MTG_20270101_0001DT10",),
+                ).fetchone()
+            self.assertIsNotNone(row)
+            self.assertEqual(row["dt_no"], 5)
+            self.assertEqual(row["jackpot_hkd"], 1500000.0)
+            self.assertEqual(row["status"], "PREDICTING")
+
+            msg = eng.format_double_trio_telegram_message(dt)
+            self.assertIn("第5口孖T", msg)
+            self.assertIn("第10場", msg)
+            self.assertIn("第11場", msg)
+            self.assertIn("多寶", msg)
+
+    def test_maybe_auto_progress_locks_and_pushes_jackpot_dt_at_t3m_once(self):
+        import asyncio
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(os.path.join(tmp, "dt_t3m.db"))
+            eng = HkjcQuantEngine(db)
+            eng.meeting_info = {
+                "date": "2027-01-01",
+                "venue_code": "ST",
+                "venue_name": "沙田",
+                "is_local_hk": True,
+            }
+            eng.update_telegram_config({"enabled": True, "auto_push_pre_race": True})
+
+            r2 = _make_sample_race("HKJC-2027-01-01-ST-R2", 2, 2.9)
+            r3 = _make_sample_race("HKJC-2027-01-01-ST-R3", 3, 35.0)
+            r10 = _make_sample_race("HKJC-2027-01-01-ST-R10", 10, 2.9)
+            r11 = _make_sample_race("HKJC-2027-01-01-ST-R11", 11, 38.0)
+            eng.races = [r2, r3, r10, r11]
+            eng.double_trio_pools = [
+                {
+                    "pool_id": "MTG_20270101_0001DT2",
+                    "dt_no": 1,
+                    "leg_races": [2, 3],
+                    "status": "START_SELL",
+                    "sell_status": "START_SELL",
+                    "investment_hkd": 200000.0,
+                    "jackpot_hkd": 0.0,
+                    "estimated_dividend_hkd": 1000000.0,
+                },
+                {
+                    "pool_id": "MTG_20270101_0001DT10",
+                    "dt_no": 5,
+                    "leg_races": [10, 11],
+                    "status": "START_SELL",
+                    "sell_status": "START_SELL",
+                    "investment_hkd": 376821.0,
+                    "jackpot_hkd": 1500000.0,
+                    "estimated_dividend_hkd": 7000000.0,
+                },
+            ]
+            eng._recompute_all_races()
+            eng._last_gql_sync_mono = 1e12  # prevent network sync during test
+
+            sent_calls = []
+
+            async def fake_send(text: str, race_id: str = "", race_no: int = 0, msg_type: str = "PRE_RACE_STRATEGY"):
+                sent_calls.append({"race_id": race_id, "race_no": race_no, "msg_type": msg_type, "text": text})
+                with db._connect() as conn:
+                    conn.execute(
+                        "INSERT INTO hkjc_telegram_logs (race_id, race_no, msg_type, status, message_text, error_detail, created_at) VALUES (?, ?, ?, 'SENT', ?, '', '2027-01-01T09:12:00Z')",
+                        (race_id, race_no, msg_type, text),
+                    )
+                return {"sent": True, "status": "SENT"}
+
+            with patch.object(eng, "sync_live_hkjc_data", AsyncMock()), \
+                 patch.object(eng, "send_telegram_message", side_effect=fake_send):
+                changed1 = asyncio.run(eng.maybe_auto_progress())
+                self.assertTrue(changed1)
+                dt_calls = [c for c in sent_calls if c["msg_type"] == "DOUBLE_TRIO_LOCK"]
+                self.assertEqual(len(dt_calls), 1)
+                self.assertEqual(dt_calls[0]["race_id"], "MTG_20270101_0001DT10")
+                self.assertEqual(dt_calls[0]["race_no"], 10)
+                self.assertIn("第5口孖T", dt_calls[0]["text"])
+                self.assertEqual(eng.double_trio["status"], "LOCKED_AT_T3")
+
+                # Second tick must deduplicate and NOT push again
+                asyncio.run(eng.maybe_auto_progress())
+                dt_calls_after = [c for c in sent_calls if c["msg_type"] == "DOUBLE_TRIO_LOCK"]
+                self.assertEqual(len(dt_calls_after), 1)
